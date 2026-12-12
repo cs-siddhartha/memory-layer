@@ -16,6 +16,8 @@ from main.memories import (
     MemoryCreate,
     MemoryRead,
     MemoryRevisionRead,
+    MemorySearch,
+    MemorySearchHit,
     SourceEventNotFound,
     correct_memory,
     create_memory,
@@ -23,6 +25,7 @@ from main.memories import (
     get_memory,
     list_memories,
     list_memory_revisions,
+    search_memories,
 )
 from main.models import Memory
 from main.source_events import (
@@ -47,7 +50,7 @@ PageSize = Annotated[int, Query(ge=1, le=100)]
 PageOffset = Annotated[int, Query(ge=0, le=10_000)]
 
 
-async def _embed_write(request: Request, content: str) -> list[float] | None:
+async def _embed_text(request: Request, content: str) -> list[float] | None:
     """Generate a vector only when embedding generation is configured."""
     client = cast(httpx2.AsyncClient | None, request.app.state.embedding_client)
     return await generate_embedding(client, content) if client is not None else None
@@ -116,7 +119,7 @@ async def post_memory(
 ) -> MemoryRead:
     """Commit a supplied fact and its history together, linked to existing evidence."""
     require_scope(caller, data.owner_id, data.scope_id)
-    embedding = await _embed_write(request, data.content)
+    embedding = await _embed_text(request, data.content)
     try:
         async with session.begin():
             memory = await create_memory(session, data, embedding=embedding)
@@ -132,6 +135,21 @@ async def post_memory(
         )
     )
     return result
+
+
+@router.post("/memories/search", tags=["Memories"])
+async def post_memory_search(
+    data: MemorySearch, request: Request, caller: Caller, session: Session
+) -> list[MemorySearchHit]:
+    """Embed a query and return matching facts from its authorized scope."""
+    require_scope(caller, data.owner_id, data.scope_id)
+    embedding = await _embed_text(request, data.query)
+    if embedding is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Embedding provider is not configured",
+        )
+    return await search_memories(session, data, embedding)
 
 
 @router.get(
@@ -189,7 +207,7 @@ async def patch_memory(
 ) -> MemoryRead:
     """Correct a memory and append its revision before responding."""
     require_scope(caller, owner_id, scope_id)
-    embedding = await _embed_write(request, data.content)
+    embedding = await _embed_text(request, data.content)
     try:
         async with session.begin():
             memory = await _require_memory(

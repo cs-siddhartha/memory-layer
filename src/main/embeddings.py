@@ -1,4 +1,4 @@
-"""Generate vectors for current memory text with the configured provider."""
+"""Generate vectors for memory and query text with the configured provider."""
 
 from math import isfinite
 from typing import Annotated
@@ -12,7 +12,7 @@ EMBEDDING_VERSION = 1
 
 
 class EmbeddingUnavailable(RuntimeError):
-    """The provider could not return a usable vector for this write."""
+    """The provider could not return a usable vector for the supplied text."""
 
 
 class _EmbeddingResult(BaseModel):
@@ -30,7 +30,7 @@ class _EmbeddingResponse(BaseModel):
 
 
 async def generate_embedding(client: httpx2.AsyncClient, content: str) -> list[float]:
-    """Fetch one vector before the caller opens its database write transaction."""
+    """Fetch and validate one vector before the caller performs database work."""
     try:
         response = await client.post(
             "https://api.openai.com/v1/embeddings",

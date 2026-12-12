@@ -5,8 +5,9 @@ from datetime import UTC, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints
-from sqlalchemy import delete, func, select
+from pgvector.sqlalchemy import VECTOR
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
+from sqlalchemy import Float, bindparam, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from main.config import Identifier
@@ -39,6 +40,62 @@ class MemoryRead(MemoryCreate):
     id: UUID
     created_at: AwareDatetime
     updated_at: AwareDatetime
+
+
+class MemorySearch(BaseModel):
+    """Describe a bounded search within a single owner and project scope."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    owner_id: Identifier
+    scope_id: Identifier
+    query: MemoryContent
+    limit: int = Field(default=10, ge=1, le=100)
+    memory_type: Identifier | None = None
+    source_event_id: UUID | None = None
+    min_similarity: float | None = Field(default=None, ge=-1, le=1)
+
+
+class MemorySearchHit(MemoryRead):
+    """Return the current memory and evidence reference with its cosine similarity."""
+
+    similarity: float
+
+
+async def search_memories(
+    session: AsyncSession, search: MemorySearch, embedding: list[float]
+) -> list[MemorySearchHit]:
+    """Rank compatible embeddings inside the scope already authorized by the caller."""
+    query_vector = bindparam(
+        "query_vector", embedding, type_=VECTOR(EMBEDDING_DIMENSIONS)
+    )
+    distance = Memory.embedding.op("<=>", return_type=Float())(query_vector)
+    max_distance = 2.0 if search.min_similarity is None else 1.0 - search.min_similarity
+    statement = select(Memory, distance).where(
+        Memory.owner_id == search.owner_id,
+        Memory.scope_id == search.scope_id,
+        Memory.embedding.is_not(None),
+        Memory.embedding_model == EMBEDDING_MODEL,
+        Memory.embedding_version == EMBEDDING_VERSION,
+        Memory.embedding_dimensions == EMBEDDING_DIMENSIONS,
+        distance <= max_distance,
+    )
+    if search.memory_type is not None:
+        statement = statement.where(Memory.memory_type == search.memory_type)
+    if search.source_event_id is not None:
+        statement = statement.where(Memory.source_event_id == search.source_event_id)
+    rows = await session.execute(
+        statement.order_by(distance, Memory.created_at.desc(), Memory.id.desc()).limit(
+            search.limit
+        )
+    )
+    return [
+        MemorySearchHit(
+            **MemoryRead.model_validate(memory).model_dump(),
+            similarity=1.0 - cosine_distance,
+        )
+        for memory, cosine_distance in rows
+    ]
 
 
 class SourceEventNotFound(LookupError):
