@@ -1,15 +1,22 @@
 """Persist explicit facts with scoped evidence, an initial revision, and audit history."""
 
 from collections.abc import Sequence
-from typing import Annotated
+from datetime import UTC, datetime
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints
-from sqlalchemy import select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from main.config import Identifier
+from main.embeddings import EMBEDDING_DIMENSIONS, EMBEDDING_MODEL, EMBEDDING_VERSION
 from main.models import Memory, MemoryOperation, MemoryVersion, SourceEvent
+
+MemoryContent = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, pattern=r"^[^\x00]+$"),
+]
 
 
 class MemoryCreate(BaseModel):
@@ -20,10 +27,7 @@ class MemoryCreate(BaseModel):
     owner_id: Identifier
     scope_id: Identifier
     source_event_id: UUID
-    content: Annotated[
-        str,
-        StringConstraints(strip_whitespace=True, min_length=1, pattern=r"^[^\x00]+$"),
-    ]
+    content: MemoryContent
     memory_type: Identifier = "fact"
 
 
@@ -41,21 +45,74 @@ class SourceEventNotFound(LookupError):
     """Indicate that evidence is absent from the requested owner and scope."""
 
 
-async def create_memory(session: AsyncSession, data: MemoryCreate) -> Memory:
-    """Flush a fact and its initial history without committing the caller's work."""
+class MemoryCorrection(BaseModel):
+    """Supply corrected text and the evidence that supports it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    content: MemoryContent
+    source_event_id: UUID
+    memory_type: Identifier | None = None
+
+
+class MemoryRevisionRead(BaseModel):
+    """Expose a snapshot of the fact and its evidence at a specific revision."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    version_number: int
+    content: str
+    memory_type: str
+    source_event_id: UUID
+    created_at: AwareDatetime
+
+
+async def _require_source_event(
+    session: AsyncSession, source_event_id: UUID, owner_id: str, scope_id: str
+) -> None:
+    """Check that evidence belongs to the same owner and scope as the fact."""
     source_id = await session.scalar(
         select(SourceEvent.id).where(
-            SourceEvent.id == data.source_event_id,
-            SourceEvent.owner_id == data.owner_id,
-            SourceEvent.scope_id == data.scope_id,
+            SourceEvent.id == source_event_id,
+            SourceEvent.owner_id == owner_id,
+            SourceEvent.scope_id == scope_id,
         )
     )
     if source_id is None:
         raise SourceEventNotFound
 
+
+def _set_embedding(memory: Memory, vector: list[float] | None) -> None:
+    """Write or clear the vector and its metadata as one set."""
+    memory.embedding = vector
+    memory.embedding_model = EMBEDDING_MODEL if vector is not None else None
+    memory.embedding_version = EMBEDDING_VERSION if vector is not None else None
+    memory.embedding_dimensions = EMBEDDING_DIMENSIONS if vector is not None else None
+
+
+async def create_memory(
+    session: AsyncSession, data: MemoryCreate, *, embedding: list[float] | None = None
+) -> Memory:
+    """Flush a fact and its initial history without committing the caller's work."""
+    await _require_source_event(
+        session, data.source_event_id, data.owner_id, data.scope_id
+    )
     memory = Memory(**data.model_dump())
+    _set_embedding(memory, embedding)
     session.add(memory)
     await session.flush()
+    _record_revision(session, memory, 1, "add")
+    await session.flush()
+    return memory
+
+
+def _record_revision(
+    session: AsyncSession,
+    memory: Memory,
+    version_number: int,
+    operation: Literal["add", "correct"],
+) -> None:
+    """Stage the fact snapshot and the audit action for the same transaction."""
     session.add_all(
         [
             MemoryVersion(
@@ -63,7 +120,7 @@ async def create_memory(session: AsyncSession, data: MemoryCreate) -> Memory:
                 scope_id=memory.scope_id,
                 memory_id=memory.id,
                 source_event_id=memory.source_event_id,
-                version_number=1,
+                version_number=version_number,
                 content=memory.content,
                 memory_type=memory.memory_type,
             ),
@@ -72,12 +129,10 @@ async def create_memory(session: AsyncSession, data: MemoryCreate) -> Memory:
                 scope_id=memory.scope_id,
                 memory_id=memory.id,
                 source_event_id=memory.source_event_id,
-                operation="add",
+                operation=operation,
             ),
         ]
     )
-    await session.flush()
-    return memory
 
 
 async def get_memory(
@@ -86,16 +141,82 @@ async def get_memory(
     *,
     owner_id: str,
     scope_id: str,
+    for_update: bool = False,
 ) -> Memory | None:
-    """Look up a fact only when its identifier, owner, and scope all match."""
-    result = await session.scalars(
-        select(Memory).where(
-            Memory.id == memory_id,
-            Memory.owner_id == owner_id,
-            Memory.scope_id == scope_id,
+    """Look up a scoped fact and optionally lock it for a lifecycle change."""
+    query = select(Memory).where(
+        Memory.id == memory_id, Memory.owner_id == owner_id, Memory.scope_id == scope_id
+    )
+    if for_update:
+        query = query.with_for_update()
+    return (await session.scalars(query)).one_or_none()
+
+
+async def correct_memory(
+    session: AsyncSession,
+    memory: Memory,
+    correction: MemoryCorrection,
+    *,
+    embedding: list[float] | None = None,
+) -> Memory:
+    """Update a locked memory and append a revision when its values change."""
+    memory_type = correction.memory_type or memory.memory_type
+    if (memory.content, memory.source_event_id, memory.memory_type) == (
+        correction.content,
+        correction.source_event_id,
+        memory_type,
+    ):
+        if embedding is not None and (
+            memory.embedding_model,
+            memory.embedding_dimensions,
+            memory.embedding_version,
+        ) != (EMBEDDING_MODEL, EMBEDDING_DIMENSIONS, EMBEDDING_VERSION):
+            _set_embedding(memory, embedding)
+            await session.flush()
+        return memory
+    await _require_source_event(
+        session, correction.source_event_id, memory.owner_id, memory.scope_id
+    )
+    latest = await session.scalar(
+        select(func.max(MemoryVersion.version_number)).where(
+            MemoryVersion.memory_id == memory.id
         )
     )
-    return result.one_or_none()
+    if memory.content != correction.content or embedding is not None:
+        _set_embedding(memory, embedding)
+    memory.content = correction.content
+    memory.source_event_id = correction.source_event_id
+    memory.memory_type = memory_type
+    memory.updated_at = datetime.now(UTC)
+    _record_revision(session, memory, (latest or 0) + 1, "correct")
+    await session.flush()
+    return memory
+
+
+async def list_memory_revisions(
+    session: AsyncSession, memory: Memory, *, limit: int, offset: int
+) -> Sequence[MemoryVersion]:
+    """Read snapshots of a scoped memory, newest revision first."""
+    result = await session.scalars(
+        select(MemoryVersion)
+        .where(MemoryVersion.memory_id == memory.id)
+        .order_by(MemoryVersion.version_number.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    return result.all()
+
+
+async def delete_memory(session: AsyncSession, memory: Memory) -> None:
+    """Remove a locked memory and its dependent rows while keeping source events."""
+    await session.execute(
+        delete(MemoryOperation).where(MemoryOperation.memory_id == memory.id)
+    )
+    await session.execute(
+        delete(MemoryVersion).where(MemoryVersion.memory_id == memory.id)
+    )
+    await session.delete(memory)
+    await session.flush()
 
 
 async def list_memories(

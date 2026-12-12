@@ -3,6 +3,7 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+import httpx2
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -12,6 +13,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from main.api import router
 from main.config import Settings
 from main.database import create_database_engine
+from main.embeddings import EmbeddingUnavailable
 
 
 def create_app() -> FastAPI:
@@ -25,16 +27,41 @@ def create_app() -> FastAPI:
         app.state.session_factory = (
             async_sessionmaker(engine, expire_on_commit=False) if engine else None
         )
+        key = settings.embedding_api_key
+        client = (
+            httpx2.AsyncClient(
+                headers={"Authorization": f"Bearer {key.get_secret_value()}"},
+                timeout=10.0,
+            )
+            if key is not None
+            else None
+        )
+        app.state.embedding_client = client
         try:
             yield
         finally:
             app.state.session_factory = None
-            if engine is not None:
-                await engine.dispose()
+            app.state.embedding_client = None
+            try:
+                if client is not None:
+                    await client.aclose()
+            finally:
+                if engine is not None:
+                    await engine.dispose()
 
     app = FastAPI(title=settings.app_name, lifespan=lifespan)
     app.state.api_clients = settings.api_clients
     app.include_router(router)
+
+    @app.exception_handler(EmbeddingUnavailable)
+    async def embedding_unavailable(_request: Request, _exc: Exception) -> JSONResponse:
+        """Return a retriable response without leaking provider details or fact text."""
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "detail": "Embedding provider is unavailable or returned an invalid vector"
+            },
+        )
 
     @app.exception_handler(OperationalError)
     @app.exception_handler(DatabaseTimeoutError)

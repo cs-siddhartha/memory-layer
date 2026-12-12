@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
 
+from pgvector.sqlalchemy import VECTOR
 from sqlalchemy import (
     CheckConstraint,
     DateTime,
@@ -18,6 +19,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from main.embeddings import EMBEDDING_DIMENSIONS
 
 
 class Base(DeclarativeBase):
@@ -79,6 +82,15 @@ class Memory(ScopedRecord, Base):
         ),
         CheckConstraint("btrim(content) <> ''", name="content_not_blank"),
         CheckConstraint("btrim(memory_type) <> ''", name="type_not_blank"),
+        CheckConstraint(
+            "(embedding IS NULL AND embedding_model IS NULL AND embedding_version IS NULL "
+            "AND embedding_dimensions IS NULL) OR "
+            "(embedding IS NOT NULL AND embedding_model IS NOT NULL "
+            "AND embedding_version IS NOT NULL AND embedding_version > 0 "
+            "AND embedding_dimensions IS NOT NULL "
+            "AND embedding_dimensions = vector_dims(embedding))",
+            name="embedding_metadata",
+        ),
         Index("ix_memories_owner_scope_created", "owner_id", "scope_id", "created_at"),
         Index("ix_memories_source_event_id", "source_event_id"),
     )
@@ -86,6 +98,12 @@ class Memory(ScopedRecord, Base):
     source_event_id: Mapped[UUID]
     content: Mapped[str] = mapped_column(Text)
     memory_type: Mapped[str] = mapped_column(Text, server_default="fact")
+    embedding: Mapped[list[float] | None] = mapped_column(
+        VECTOR(EMBEDDING_DIMENSIONS), deferred=True
+    )
+    embedding_model: Mapped[str | None] = mapped_column(Text)
+    embedding_version: Mapped[int | None] = mapped_column(Integer)
+    embedding_dimensions: Mapped[int | None] = mapped_column(Integer)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

@@ -1,22 +1,30 @@
 """HTTP resource operations for evidence and explicit memories."""
 
-from typing import Annotated
+from typing import Annotated, cast
 from uuid import UUID
 
+import httpx2
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from main.auth import Caller, authenticate_client, require_scope
 from main.config import Identifier
 from main.database import get_session
+from main.embeddings import generate_embedding
 from main.memories import (
+    MemoryCorrection,
     MemoryCreate,
     MemoryRead,
+    MemoryRevisionRead,
     SourceEventNotFound,
+    correct_memory,
     create_memory,
+    delete_memory,
     get_memory,
     list_memories,
+    list_memory_revisions,
 )
+from main.models import Memory
 from main.source_events import (
     SourceEventCreate,
     SourceEventRead,
@@ -31,12 +39,18 @@ router = APIRouter(
     responses={
         401: {"description": "Missing or invalid bearer token"},
         403: {"description": "Owner or scope not permitted"},
-        503: {"description": "Database unavailable or not configured"},
+        503: {"description": "A required database or embedding service is unavailable"},
     },
 )
 Session = Annotated[AsyncSession, Depends(get_session, scope="function")]
 PageSize = Annotated[int, Query(ge=1, le=100)]
 PageOffset = Annotated[int, Query(ge=0, le=10_000)]
+
+
+async def _embed_write(request: Request, content: str) -> list[float] | None:
+    """Generate a vector only when embedding generation is configured."""
+    client = cast(httpx2.AsyncClient | None, request.app.state.embedding_client)
+    return await generate_embedding(client, content) if client is not None else None
 
 
 @router.post("/source-events", status_code=status.HTTP_201_CREATED, tags=["Sources"])
@@ -102,9 +116,10 @@ async def post_memory(
 ) -> MemoryRead:
     """Commit a supplied fact and its history together, linked to existing evidence."""
     require_scope(caller, data.owner_id, data.scope_id)
+    embedding = await _embed_write(request, data.content)
     try:
         async with session.begin():
-            memory = await create_memory(session, data)
+            memory = await create_memory(session, data, embedding=embedding)
             result = MemoryRead.model_validate(memory)
     except SourceEventNotFound:
         raise HTTPException(
@@ -133,12 +148,106 @@ async def read_memory(
 ) -> MemoryRead:
     """Return an explicit fact with the source reference needed to inspect evidence."""
     require_scope(caller, owner_id, scope_id)
-    memory = await get_memory(session, memory_id, owner_id=owner_id, scope_id=scope_id)
+    memory = await _require_memory(session, memory_id, owner_id, scope_id)
+    return MemoryRead.model_validate(memory)
+
+
+async def _require_memory(
+    session: AsyncSession,
+    memory_id: UUID,
+    owner_id: str,
+    scope_id: str,
+    *,
+    for_update: bool = False,
+) -> Memory:
+    """Use the same scoped lookup and missing-record response across memory routes."""
+    memory = await get_memory(
+        session, memory_id, owner_id=owner_id, scope_id=scope_id, for_update=for_update
+    )
     if memory is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Memory not found"
         )
-    return MemoryRead.model_validate(memory)
+    return memory
+
+
+@router.patch(
+    "/memories/{memory_id}",
+    tags=["Memories"],
+    responses={
+        404: {"description": "Memory or supporting source not found in this scope"}
+    },
+)
+async def patch_memory(
+    memory_id: UUID,
+    data: MemoryCorrection,
+    request: Request,
+    owner_id: Annotated[Identifier, Query()],
+    scope_id: Annotated[Identifier, Query()],
+    caller: Caller,
+    session: Session,
+) -> MemoryRead:
+    """Correct a memory and append its revision before responding."""
+    require_scope(caller, owner_id, scope_id)
+    embedding = await _embed_write(request, data.content)
+    try:
+        async with session.begin():
+            memory = await _require_memory(
+                session, memory_id, owner_id, scope_id, for_update=True
+            )
+            result = MemoryRead.model_validate(
+                await correct_memory(session, memory, data, embedding=embedding)
+            )
+    except SourceEventNotFound:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Source event not found in this owner and scope",
+        ) from None
+    return result
+
+
+@router.get(
+    "/memories/{memory_id}/history",
+    tags=["Memories"],
+    responses={404: {"description": "Memory not found in this owner and scope"}},
+)
+async def read_memory_history(
+    memory_id: UUID,
+    owner_id: Annotated[Identifier, Query()],
+    scope_id: Annotated[Identifier, Query()],
+    caller: Caller,
+    session: Session,
+    limit: PageSize = 20,
+    offset: PageOffset = 0,
+) -> list[MemoryRevisionRead]:
+    """Return the revision snapshots of an authorized memory."""
+    require_scope(caller, owner_id, scope_id)
+    memory = await _require_memory(session, memory_id, owner_id, scope_id)
+    revisions = await list_memory_revisions(session, memory, limit=limit, offset=offset)
+    return [MemoryRevisionRead.model_validate(revision) for revision in revisions]
+
+
+@router.delete(
+    "/memories/{memory_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    tags=["Memories"],
+    responses={404: {"description": "Memory not found in this owner and scope"}},
+)
+async def remove_memory(
+    memory_id: UUID,
+    owner_id: Annotated[Identifier, Query()],
+    scope_id: Annotated[Identifier, Query()],
+    caller: Caller,
+    session: Session,
+) -> Response:
+    """Remove the memory and its history atomically."""
+    require_scope(caller, owner_id, scope_id)
+    async with session.begin():
+        memory = await _require_memory(
+            session, memory_id, owner_id, scope_id, for_update=True
+        )
+        await delete_memory(session, memory)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/source-events", tags=["Sources"])

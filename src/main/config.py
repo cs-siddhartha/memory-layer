@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     app_name: str = Field(default="Memory Layer", min_length=1)
     environment: Literal["development", "test", "production"] = "development"
     database_url: SecretStr | None = None
+    embedding_api_key: SecretStr | None = Field(default=None, min_length=1)
     api_clients: tuple[ApiClientGrant, ...] = ()
 
     @field_validator("api_clients")
