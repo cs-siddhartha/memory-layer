@@ -1,6 +1,7 @@
 """Validate and persist original inputs so future memories can cite their evidence."""
 
-from typing import Annotated, Literal
+from collections.abc import Sequence
+from typing import Literal
 from uuid import UUID
 
 from pydantic import (
@@ -8,18 +9,13 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    StringConstraints,
     field_validator,
 )
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from main.config import Identifier
 from main.models import SourceEvent
-
-Identifier = Annotated[
-    str,
-    StringConstraints(strip_whitespace=True, min_length=1, pattern=r"^[^\x00]+$"),
-]
 
 
 class SourceMessage(BaseModel):
@@ -112,3 +108,29 @@ async def get_source_event(
         )
     )
     return result.one_or_none()
+
+
+async def list_source_events(
+    session: AsyncSession,
+    *,
+    owner_id: str,
+    scope_id: str,
+    harness_id: str | None,
+    session_id: str | None,
+    limit: int,
+    offset: int,
+) -> Sequence[SourceEvent]:
+    """Page through scoped evidence, optionally narrowing it by harness or session."""
+    query = select(SourceEvent).where(
+        SourceEvent.owner_id == owner_id, SourceEvent.scope_id == scope_id
+    )
+    if harness_id is not None:
+        query = query.where(SourceEvent.harness_id == harness_id)
+    if session_id is not None:
+        query = query.where(SourceEvent.session_id == session_id)
+    result = await session.scalars(
+        query.order_by(SourceEvent.created_at.desc(), SourceEvent.id.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    return result.all()

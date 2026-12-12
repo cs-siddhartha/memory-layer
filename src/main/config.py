@@ -1,11 +1,33 @@
 """Validated service configuration loaded from the environment."""
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    StringConstraints,
+    field_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
+
+Identifier = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, pattern=r"^[^\x00]+$"),
+]
+
+
+class ApiClientGrant(BaseModel):
+    """Bind a harness credential to an owner and explicitly permitted scopes."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    token: SecretStr = Field(min_length=32)
+    owner_id: Identifier
+    scope_ids: frozenset[Identifier] = Field(min_length=1)
 
 
 class Settings(BaseSettings):
@@ -23,6 +45,25 @@ class Settings(BaseSettings):
     app_name: str = Field(default="Memory Layer", min_length=1)
     environment: Literal["development", "test", "production"] = "development"
     database_url: SecretStr | None = None
+    api_clients: tuple[ApiClientGrant, ...] = ()
+
+    @field_validator("api_clients")
+    @classmethod
+    def validate_api_clients(
+        cls, clients: tuple[ApiClientGrant, ...]
+    ) -> tuple[ApiClientGrant, ...]:
+        """Reject ambiguous credentials and tokens that cannot be used in a header."""
+        tokens = [client.token.get_secret_value() for client in clients]
+        if any(
+            not token.isascii() or not token.isprintable() or " " in token
+            for token in tokens
+        ):
+            raise ValueError(
+                "API tokens must use visible ASCII characters without spaces"
+            )
+        if len(set(tokens)) != len(tokens):
+            raise ValueError("API tokens must be unique")
+        return clients
 
     @field_validator("database_url")
     @classmethod

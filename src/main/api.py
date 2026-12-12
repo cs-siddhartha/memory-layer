@@ -6,6 +6,8 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from main.auth import Caller, authenticate_client, require_scope
+from main.config import Identifier
 from main.database import get_session
 from main.memories import (
     MemoryCreate,
@@ -13,27 +15,40 @@ from main.memories import (
     SourceEventNotFound,
     create_memory,
     get_memory,
+    list_memories,
 )
 from main.source_events import (
-    Identifier,
     SourceEventCreate,
     SourceEventRead,
     create_source_event,
     get_source_event,
+    list_source_events,
 )
 
 router = APIRouter(
     prefix="/v1",
-    responses={503: {"description": "Database unavailable or not configured"}},
+    dependencies=[Depends(authenticate_client)],
+    responses={
+        401: {"description": "Missing or invalid bearer token"},
+        403: {"description": "Owner or scope not permitted"},
+        503: {"description": "Database unavailable or not configured"},
+    },
 )
 Session = Annotated[AsyncSession, Depends(get_session, scope="function")]
+PageSize = Annotated[int, Query(ge=1, le=100)]
+PageOffset = Annotated[int, Query(ge=0, le=10_000)]
 
 
 @router.post("/source-events", status_code=status.HTTP_201_CREATED, tags=["Sources"])
 async def post_source_event(
-    data: SourceEventCreate, request: Request, response: Response, session: Session
+    data: SourceEventCreate,
+    request: Request,
+    response: Response,
+    caller: Caller,
+    session: Session,
 ) -> SourceEventRead:
     """Commit original input before returning its stable evidence reference."""
+    require_scope(caller, data.owner_id, data.scope_id)
     async with session.begin():
         event = await create_source_event(session, data)
         result = SourceEventRead.model_validate(event)
@@ -54,9 +69,11 @@ async def read_source_event(
     event_id: UUID,
     owner_id: Annotated[Identifier, Query()],
     scope_id: Annotated[Identifier, Query()],
+    caller: Caller,
     session: Session,
 ) -> SourceEventRead:
     """Return the original evidence matching the requested scope and identifier."""
+    require_scope(caller, owner_id, scope_id)
     event = await get_source_event(
         session, event_id, owner_id=owner_id, scope_id=scope_id
     )
@@ -77,9 +94,14 @@ async def read_source_event(
     },
 )
 async def post_memory(
-    data: MemoryCreate, request: Request, response: Response, session: Session
+    data: MemoryCreate,
+    request: Request,
+    response: Response,
+    caller: Caller,
+    session: Session,
 ) -> MemoryRead:
     """Commit a supplied fact and its history together, linked to existing evidence."""
+    require_scope(caller, data.owner_id, data.scope_id)
     try:
         async with session.begin():
             memory = await create_memory(session, data)
@@ -106,12 +128,64 @@ async def read_memory(
     memory_id: UUID,
     owner_id: Annotated[Identifier, Query()],
     scope_id: Annotated[Identifier, Query()],
+    caller: Caller,
     session: Session,
 ) -> MemoryRead:
     """Return an explicit fact with the source reference needed to inspect evidence."""
+    require_scope(caller, owner_id, scope_id)
     memory = await get_memory(session, memory_id, owner_id=owner_id, scope_id=scope_id)
     if memory is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Memory not found"
         )
     return MemoryRead.model_validate(memory)
+
+
+@router.get("/source-events", tags=["Sources"])
+async def read_source_events(
+    owner_id: Annotated[Identifier, Query()],
+    scope_id: Annotated[Identifier, Query()],
+    caller: Caller,
+    session: Session,
+    harness_id: Annotated[Identifier | None, Query()] = None,
+    session_id: Annotated[Identifier | None, Query()] = None,
+    limit: PageSize = 20,
+    offset: PageOffset = 0,
+) -> list[SourceEventRead]:
+    """List recent evidence within an authorized owner and scope."""
+    require_scope(caller, owner_id, scope_id)
+    events = await list_source_events(
+        session,
+        owner_id=owner_id,
+        scope_id=scope_id,
+        harness_id=harness_id,
+        session_id=session_id,
+        limit=limit,
+        offset=offset,
+    )
+    return [SourceEventRead.model_validate(event) for event in events]
+
+
+@router.get("/memories", tags=["Memories"])
+async def read_memories(
+    owner_id: Annotated[Identifier, Query()],
+    scope_id: Annotated[Identifier, Query()],
+    caller: Caller,
+    session: Session,
+    memory_type: Annotated[Identifier | None, Query()] = None,
+    source_event_id: UUID | None = None,
+    limit: PageSize = 20,
+    offset: PageOffset = 0,
+) -> list[MemoryRead]:
+    """List recent memories within an authorized owner and scope."""
+    require_scope(caller, owner_id, scope_id)
+    memories = await list_memories(
+        session,
+        owner_id=owner_id,
+        scope_id=scope_id,
+        memory_type=memory_type,
+        source_event_id=source_event_id,
+        limit=limit,
+        offset=offset,
+    )
+    return [MemoryRead.model_validate(memory) for memory in memories]

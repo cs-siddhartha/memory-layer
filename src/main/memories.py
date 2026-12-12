@@ -1,5 +1,6 @@
 """Persist explicit facts with scoped evidence, an initial revision, and audit history."""
 
+from collections.abc import Sequence
 from typing import Annotated
 from uuid import UUID
 
@@ -7,8 +8,8 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from main.config import Identifier
 from main.models import Memory, MemoryOperation, MemoryVersion, SourceEvent
-from main.source_events import Identifier
 
 
 class MemoryCreate(BaseModel):
@@ -95,3 +96,29 @@ async def get_memory(
         )
     )
     return result.one_or_none()
+
+
+async def list_memories(
+    session: AsyncSession,
+    *,
+    owner_id: str,
+    scope_id: str,
+    memory_type: str | None,
+    source_event_id: UUID | None,
+    limit: int,
+    offset: int,
+) -> Sequence[Memory]:
+    """Page through a single scope in a deterministic order, with optional filters."""
+    query = select(Memory).where(
+        Memory.owner_id == owner_id, Memory.scope_id == scope_id
+    )
+    if memory_type is not None:
+        query = query.where(Memory.memory_type == memory_type)
+    if source_event_id is not None:
+        query = query.where(Memory.source_event_id == source_event_id)
+    result = await session.scalars(
+        query.order_by(Memory.created_at.desc(), Memory.id.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    return result.all()

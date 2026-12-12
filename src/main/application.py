@@ -33,6 +33,7 @@ def create_app() -> FastAPI:
                 await engine.dispose()
 
     app = FastAPI(title=settings.app_name, lifespan=lifespan)
+    app.state.api_clients = settings.api_clients
     app.include_router(router)
 
     @app.exception_handler(OperationalError)
