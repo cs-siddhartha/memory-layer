@@ -1,7 +1,6 @@
 """Turn a source event into searchable memories through a retryable write path."""
 
 import json
-import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Annotated
@@ -15,12 +14,28 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from main.config import Identifier
 from main.embeddings import EmbeddingUnavailable, generate_embeddings
-from main.extraction import ExtractionUnavailable, extract_facts_with_context
-from main.memories import MemoryContent, MemoryCreate, create_memory
-from main.models import Memory, MemoryOperation, MemoryVersion, SourceEvent
+from main.entities import EntityMention
+from main.extraction import (
+    ExtractionUnavailable,
+    FactCandidate,
+    extract_facts_with_context,
+)
+from main.memories import (
+    MEMORY_WHITESPACE,
+    MemoryContent,
+    MemoryCreate,
+    create_memory,
+    normalize_memory_text,
+)
+from main.models import (
+    Memory,
+    MemoryEntity,
+    MemoryOperation,
+    MemoryVersion,
+    SourceEvent,
+)
 from main.source_events import SourceEventCreate, SourceEventRead, source_event_values
 
-_WHITESPACE = "[ \t\n\r\f\v]+"
 IngestionKey = Annotated[Identifier, Field(max_length=200)]
 _INGESTION_KEY = TypeAdapter(IngestionKey)
 
@@ -41,6 +56,7 @@ class PreparedFact(BaseModel):
     content: MemoryContent
     memory_type: Identifier = "fact"
     embedding: list[float] | None = None
+    entities: list[EntityMention] = Field(default_factory=list)
 
 
 class IngestionResult(BaseModel):
@@ -49,10 +65,6 @@ class IngestionResult(BaseModel):
     source_event_id: UUID
     replayed: bool
     created_memories: int | None
-
-
-def _normalize_content(content: str) -> str:
-    return re.sub(_WHITESPACE, " ", content).strip(" ")
 
 
 async def ingest_source(
@@ -84,15 +96,17 @@ async def ingest_source(
         candidates = await extract_facts_with_context(
             extraction_client, embedding_client, sessions, source, model=model
         )
-        contents: dict[str, str] = {}
+        distinct: dict[str, FactCandidate] = {}
         for candidate in candidates:
-            contents.setdefault(
-                _normalize_content(candidate.content), candidate.content
-            )
-        vectors = await generate_embeddings(embedding_client, list(contents.values()))
+            distinct.setdefault(normalize_memory_text(candidate.content), candidate)
+        vectors = await generate_embeddings(
+            embedding_client, [candidate.content for candidate in distinct.values()]
+        )
         prepared = [
-            PreparedFact(content=content, embedding=vector)
-            for content, vector in zip(contents.values(), vectors, strict=True)
+            PreparedFact(
+                content=candidate.content, embedding=vector, entities=candidate.entities
+            )
+            for candidate, vector in zip(distinct.values(), vectors, strict=True)
         ]
 
     async with session.begin():
@@ -176,7 +190,7 @@ async def complete_ingestion(
 
     candidates: dict[tuple[str, str], PreparedFact] = {}
     for fact in facts:
-        normalized = _normalize_content(fact.content)
+        normalized = normalize_memory_text(fact.content)
         candidates.setdefault((fact.memory_type, normalized), fact)
 
     created = 0
@@ -186,7 +200,7 @@ async def complete_ingestion(
             select(func.pg_advisory_xact_lock(func.hashtextextended(lock_name, 0)))
         )
         normalized_content = func.btrim(
-            func.regexp_replace(Memory.content, _WHITESPACE, " ", "g"), type_=Text
+            func.regexp_replace(Memory.content, MEMORY_WHITESPACE, " ", "g"), type_=Text
         )
         rows = await session.execute(
             select(Memory.id, Memory.memory_type, normalized_content)
@@ -223,7 +237,7 @@ async def complete_ingestion(
                     )
                 )
                 continue
-            await create_memory(
+            memory = await create_memory(
                 session,
                 MemoryCreate(
                     owner_id=owner_id,
@@ -233,6 +247,17 @@ async def complete_ingestion(
                     content=fact.content,
                 ),
                 embedding=fact.embedding,
+            )
+            session.add_all(
+                MemoryEntity(
+                    memory_id=memory.id,
+                    owner_id=owner_id,
+                    scope_id=scope_id,
+                    name=entity.name,
+                    kind=entity.kind,
+                    aliases=entity.aliases,
+                )
+                for entity in fact.entities
             )
             created += 1
 

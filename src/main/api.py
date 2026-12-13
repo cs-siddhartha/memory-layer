@@ -192,7 +192,11 @@ async def post_memory(
 async def post_memory_search(
     data: MemorySearch, request: Request, caller: Caller, session: Session
 ) -> list[MemorySearchHit]:
-    """Embed a query and return matching facts from its authorized scope."""
+    """Embed the query and retrieve matching facts from the authorized scope.
+
+    Combined ranking reranks the semantic candidate window. Keyword and entity
+    matches outside that window cannot enter the response.
+    """
     require_scope(caller, data.owner_id, data.scope_id)
     embedding = await _embed_text(request, data.query)
     if embedding is None:

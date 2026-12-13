@@ -17,7 +17,7 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from main.embeddings import EMBEDDING_DIMENSIONS
@@ -122,6 +122,25 @@ class Memory(ScopedRecord, Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+
+class MemoryEntity(ScopedRecord, Base):
+    """Link a fact to a local entity mention without assigning a shared identity."""
+
+    __tablename__ = "memory_entities"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["memory_id", "owner_id", "scope_id"],
+            ["memories.id", "memories.owner_id", "memories.scope_id"],
+            ondelete="CASCADE",
+        ),
+        Index("ix_memory_entities_memory_id", "memory_id"),
+    )
+
+    memory_id: Mapped[UUID]
+    name: Mapped[str] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(Text)
+    aliases: Mapped[list[str]] = mapped_column(ARRAY(Text))
 
 
 class MemoryVersion(ScopedRecord, Base):

@@ -9,6 +9,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationErro
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from main.embeddings import generate_embedding
+from main.entities import EntityMention, ground_entities
 from main.memories import MemorySearch, search_memories
 from main.source_events import SourceEventRead
 
@@ -26,7 +27,12 @@ Return each candidate as an exact, contiguous quote and the original message_ind
 Use a complete statement that preserves the subject, meaning, negation, and qualifiers.
 Skip questions, hypotheticals, temporary chatter, unconfirmed suggestions, and quoted
 or reported claims by other people. Do not infer agreement or rewrite first person
-statements. Return an empty facts list if nothing qualifies. Return at most 20 facts."""
+statements. Return an empty facts list if nothing qualifies. Return at most 20 facts.
+
+For each fact, list up to eight named entities whose exact names appear in its quote.
+List aliases only when the quote explicitly says the names refer to the same thing
+or defines a parenthesized acronym. Use empty lists when there are no entities or aliases.
+Do not infer connections to names in related memories."""
 
 
 class ExtractionUnavailable(RuntimeError):
@@ -41,6 +47,7 @@ class FactCandidate(BaseModel):
     speaker_id: str | None
     occurred_at: AwareDatetime | None
     content: str
+    entities: list[EntityMention] = Field(default_factory=list)
 
 
 class _EvidenceSpan(BaseModel):
@@ -50,6 +57,7 @@ class _EvidenceSpan(BaseModel):
 
     message_index: int
     quote: str
+    entities: list[EntityMention] = Field(max_length=8)
 
 
 class _ExtractionOutput(BaseModel):
@@ -161,6 +169,7 @@ async def extract_facts(
                 speaker_id=evidence.speaker_id,
                 occurred_at=evidence.occurred_at or source.occurred_at,
                 content=fact.quote,
+                entities=ground_entities(fact.quote, fact.entities),
             )
         )
     return candidates
@@ -192,6 +201,7 @@ async def extract_facts_with_context(
         scope_id=source.scope_id,
         query="\n".join(query_parts),
         limit=_CONTEXT_LIMIT,
+        ranking="semantic",
     )
     embedding = await generate_embedding(embedding_client, search.query)
     async with sessions() as session:
