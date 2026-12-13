@@ -1,7 +1,7 @@
 """HTTP entry point for the memory service."""
 
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 import httpx2
 from fastapi import FastAPI, Request, status
@@ -14,6 +14,7 @@ from main.api import router
 from main.config import Settings
 from main.database import create_database_engine
 from main.embeddings import EmbeddingUnavailable
+from main.extraction import ExtractionUnavailable
 
 
 def create_app() -> FastAPI:
@@ -27,27 +28,41 @@ def create_app() -> FastAPI:
         app.state.session_factory = (
             async_sessionmaker(engine, expire_on_commit=False) if engine else None
         )
-        key = settings.embedding_api_key
-        client = (
-            httpx2.AsyncClient(
-                headers={"Authorization": f"Bearer {key.get_secret_value()}"},
-                timeout=10.0,
-            )
-            if key is not None
-            else None
-        )
-        app.state.embedding_client = client
-        try:
-            yield
-        finally:
-            app.state.session_factory = None
+        async with AsyncExitStack() as resources:
+            if engine is not None:
+                resources.push_async_callback(engine.dispose)
             app.state.embedding_client = None
+            app.state.extraction_client = None
+            app.state.extraction_model = settings.extraction_model
+            if settings.embedding_api_key is not None:
+                app.state.embedding_client = await resources.enter_async_context(
+                    httpx2.AsyncClient(
+                        headers={
+                            "Authorization": (
+                                f"Bearer {settings.embedding_api_key.get_secret_value()}"
+                            )
+                        },
+                        timeout=10.0,
+                    )
+                )
+            if settings.extraction_api_key is not None:
+                app.state.extraction_client = await resources.enter_async_context(
+                    httpx2.AsyncClient(
+                        base_url=str(settings.extraction_base_url),
+                        headers={
+                            "Authorization": (
+                                f"Bearer {settings.extraction_api_key.get_secret_value()}"
+                            )
+                        },
+                        timeout=30.0,
+                    )
+                )
             try:
-                if client is not None:
-                    await client.aclose()
+                yield
             finally:
-                if engine is not None:
-                    await engine.dispose()
+                app.state.session_factory = None
+                app.state.embedding_client = None
+                app.state.extraction_client = None
 
     app = FastAPI(title=settings.app_name, lifespan=lifespan)
     app.state.api_clients = settings.api_clients
@@ -70,6 +85,18 @@ def create_app() -> FastAPI:
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={"detail": "Database is unavailable"},
+        )
+
+    @app.exception_handler(ExtractionUnavailable)
+    async def extraction_unavailable(
+        _request: Request, _exc: Exception
+    ) -> JSONResponse:
+        """Keep failed ingestion retryable and provider responses private."""
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "detail": "Extraction provider is unavailable or returned invalid evidence"
+            },
         )
 
     @app.exception_handler(IntegrityError)

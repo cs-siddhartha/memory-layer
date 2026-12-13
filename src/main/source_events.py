@@ -71,21 +71,21 @@ async def create_source_event(
     sources and derived records atomically. JSON serialization preserves nested
     message timestamps in a format PostgreSQL JSONB can store.
     """
-    event = SourceEvent(
-        owner_id=data.owner_id,
-        scope_id=data.scope_id,
-        harness_id=data.harness_id,
-        session_id=data.session_id,
-        external_event_id=data.external_event_id,
-        occurred_at=data.occurred_at,
-        messages=[
-            message.model_dump(mode="json", exclude_none=True)
-            for message in data.messages
-        ],
-    )
+    event = SourceEvent(**source_event_values(data))
     session.add(event)
     await session.flush()
     return event
+
+
+def source_event_values(data: SourceEventCreate) -> dict[str, object]:
+    """Serialize message timestamps for JSONB while keeping the event time typed."""
+    return {
+        **data.model_dump(exclude={"messages"}),
+        "messages": [
+            message.model_dump(mode="json", exclude_none=True)
+            for message in data.messages
+        ],
+    }
 
 
 async def get_source_event(

@@ -3,6 +3,7 @@
 from typing import Annotated, Literal
 
 from pydantic import (
+    AnyHttpUrl,
     BaseModel,
     ConfigDict,
     Field,
@@ -46,6 +47,9 @@ class Settings(BaseSettings):
     environment: Literal["development", "test", "production"] = "development"
     database_url: SecretStr | None = None
     embedding_api_key: SecretStr | None = Field(default=None, min_length=1)
+    extraction_api_key: SecretStr | None = Field(default=None, min_length=1)
+    extraction_base_url: AnyHttpUrl = AnyHttpUrl("https://api.openai.com/v1/")
+    extraction_model: Identifier = "gpt-4.1-mini"
     api_clients: tuple[ApiClientGrant, ...] = ()
 
     @field_validator("api_clients")

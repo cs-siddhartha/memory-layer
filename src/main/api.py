@@ -1,16 +1,31 @@
-"""HTTP resource operations for evidence and explicit memories."""
+"""HTTP resource operations for evidence, ingestion, and memories."""
 
 from typing import Annotated, cast
 from uuid import UUID
 
 import httpx2
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import (
+    APIRouter,
+    Depends,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    status,
+)
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from main.auth import Caller, authenticate_client, require_scope
 from main.config import Identifier
 from main.database import get_session
 from main.embeddings import generate_embedding
+from main.ingestion import (
+    IdempotencyConflict,
+    IngestionKey,
+    IngestionResult,
+    ingest_source,
+)
 from main.memories import (
     MemoryCorrection,
     MemoryCreate,
@@ -42,7 +57,7 @@ router = APIRouter(
     responses={
         401: {"description": "Missing or invalid bearer token"},
         403: {"description": "Owner or scope not permitted"},
-        503: {"description": "A required database or embedding service is unavailable"},
+        503: {"description": "A required database or model provider is unavailable"},
     },
 )
 Session = Annotated[AsyncSession, Depends(get_session, scope="function")]
@@ -54,6 +69,42 @@ async def _embed_text(request: Request, content: str) -> list[float] | None:
     """Generate a vector only when embedding generation is configured."""
     client = cast(httpx2.AsyncClient | None, request.app.state.embedding_client)
     return await generate_embedding(client, content) if client is not None else None
+
+
+@router.post(
+    "/ingestions",
+    tags=["Ingestion"],
+    responses={
+        409: {"description": "Idempotency key already used for different evidence"}
+    },
+)
+async def post_ingestion(
+    data: SourceEventCreate,
+    request: Request,
+    caller: Caller,
+    session: Session,
+    key: Annotated[IngestionKey, Header(alias="Idempotency-Key")],
+) -> IngestionResult:
+    """Save attributed messages, extract facts, and make them searchable before returning."""
+    require_scope(caller, data.owner_id, data.scope_id)
+    try:
+        return await ingest_source(
+            session,
+            cast(async_sessionmaker[AsyncSession], request.app.state.session_factory),
+            data,
+            key,
+            extraction_client=cast(
+                httpx2.AsyncClient | None, request.app.state.extraction_client
+            ),
+            embedding_client=cast(
+                httpx2.AsyncClient | None, request.app.state.embedding_client
+            ),
+            model=cast(str, request.app.state.extraction_model),
+        )
+    except IdempotencyConflict as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+        ) from None
 
 
 @router.post("/source-events", status_code=status.HTTP_201_CREATED, tags=["Sources"])

@@ -54,6 +54,17 @@ class SourceEvent(ScopedRecord, Base):
     __tablename__ = "source_events"
     __table_args__ = (
         UniqueConstraint("id", "owner_id", "scope_id"),
+        UniqueConstraint(
+            "owner_id",
+            "scope_id",
+            "harness_id",
+            "idempotency_key",
+            name="uq_source_events_ingestion_key",
+        ),
+        CheckConstraint(
+            "ingestion_completed_at IS NULL OR idempotency_key IS NOT NULL",
+            name="ingestion_requires_key",
+        ),
         CheckConstraint("btrim(owner_id) <> ''", name="owner_not_blank"),
         CheckConstraint("btrim(scope_id) <> ''", name="scope_not_blank"),
         CheckConstraint("btrim(harness_id) <> ''", name="harness_not_blank"),
@@ -68,6 +79,10 @@ class SourceEvent(ScopedRecord, Base):
     external_event_id: Mapped[str | None] = mapped_column(Text)
     messages: Mapped[list[dict[str, Any]]] = mapped_column(JSONB)
     occurred_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    idempotency_key: Mapped[str | None] = mapped_column(Text)
+    ingestion_completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
 
 
 class Memory(ScopedRecord, Base):
@@ -152,7 +167,8 @@ class MemoryOperation(ScopedRecord, Base):
         CheckConstraint("btrim(owner_id) <> ''", name="owner_not_blank"),
         CheckConstraint("btrim(scope_id) <> ''", name="scope_not_blank"),
         CheckConstraint(
-            "operation IN ('add', 'correct', 'delete')", name="valid_operation"
+            "operation IN ('add', 'correct', 'delete', 'support')",
+            name="valid_operation",
         ),
         CheckConstraint("jsonb_typeof(details) = 'object'", name="details_object"),
         CheckConstraint(

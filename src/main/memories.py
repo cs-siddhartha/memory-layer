@@ -7,8 +7,9 @@ from uuid import UUID
 
 from pgvector.sqlalchemy import VECTOR
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
-from sqlalchemy import Float, bindparam, delete, func, select
+from sqlalchemy import Float, bindparam, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from main.config import Identifier
 from main.embeddings import EMBEDDING_DIMENSIONS, EMBEDDING_MODEL, EMBEDDING_VERSION
@@ -83,7 +84,7 @@ async def search_memories(
     if search.memory_type is not None:
         statement = statement.where(Memory.memory_type == search.memory_type)
     if search.source_event_id is not None:
-        statement = statement.where(Memory.source_event_id == search.source_event_id)
+        statement = statement.where(_supported_by(search.source_event_id))
     rows = await session.execute(
         statement.order_by(distance, Memory.created_at.desc(), Memory.id.desc()).limit(
             search.limit
@@ -293,10 +294,31 @@ async def list_memories(
     if memory_type is not None:
         query = query.where(Memory.memory_type == memory_type)
     if source_event_id is not None:
-        query = query.where(Memory.source_event_id == source_event_id)
+        query = query.where(_supported_by(source_event_id))
     result = await session.scalars(
         query.order_by(Memory.created_at.desc(), Memory.id.desc())
         .limit(limit)
         .offset(offset)
     )
     return result.all()
+
+
+def _supported_by(source_event_id: UUID) -> ColumnElement[bool]:
+    """Match sources for the current fact without attributing corrections to old repeats."""
+    current_version = (
+        select(func.max(MemoryVersion.version_number))
+        .where(MemoryVersion.memory_id == Memory.id)
+        .correlate(Memory)
+        .scalar_subquery()
+    )
+    support = (
+        select(MemoryOperation.id)
+        .where(
+            MemoryOperation.memory_id == Memory.id,
+            MemoryOperation.source_event_id == source_event_id,
+            MemoryOperation.operation == "support",
+            MemoryOperation.details["version_number"].as_integer() == current_version,
+        )
+        .exists()
+    )
+    return or_(Memory.source_event_id == source_event_id, support)
