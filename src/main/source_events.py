@@ -1,6 +1,7 @@
 """Validate and persist original inputs so future memories can cite their evidence."""
 
 from collections.abc import Sequence
+from datetime import date
 from typing import Literal
 from uuid import UUID
 
@@ -60,6 +61,7 @@ class SourceEventRead(SourceEventCreate):
 
     id: UUID
     created_at: AwareDatetime
+    occurred_local_date: date | None = Field(default=None, exclude=True)
 
 
 async def create_source_event(
@@ -81,6 +83,7 @@ def source_event_values(data: SourceEventCreate) -> dict[str, object]:
     """Serialize message timestamps for JSONB while keeping the event time typed."""
     return {
         **data.model_dump(exclude={"messages"}),
+        "occurred_local_date": data.occurred_at.date() if data.occurred_at else None,
         "messages": [
             message.model_dump(mode="json", exclude_none=True)
             for message in data.messages

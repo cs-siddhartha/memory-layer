@@ -23,6 +23,8 @@ from main.models import (
     MemoryVersion,
     SourceEvent,
 )
+from main.temporal import TemporalDetails, TemporalIdentity
+from main.temporal_search import TemporalSearch, infer_temporal_search, temporal_scores
 
 MemoryContent = Annotated[
     str,
@@ -52,6 +54,7 @@ class MemoryRead(MemoryCreate):
     id: UUID
     created_at: AwareDatetime
     updated_at: AwareDatetime
+    temporal: TemporalDetails | None = None
 
 
 class MemorySearch(BaseModel):
@@ -67,6 +70,9 @@ class MemorySearch(BaseModel):
     source_event_id: UUID | None = None
     min_similarity: float | None = Field(default=None, ge=-1, le=1)
     ranking: Literal["combined", "semantic"] = "combined"
+    temporal: TemporalSearch | None = Field(
+        default=None, description="Override temporal intent inference in combined mode."
+    )
     max_content_chars: int = Field(
         default=12_000,
         ge=1,
@@ -84,6 +90,9 @@ class MemorySearchHit(MemoryRead):
         description="One if a linked name or alias appears in the query."
     )
     matched_entities: list[str]
+    temporal_score: float | None = Field(
+        description="Temporal relevance when the query has a time intent."
+    )
     score: float = Field(description="Final ranking score for the requested mode.")
 
 
@@ -146,8 +155,21 @@ async def search_memories(
         )
     )
     query = normalize_label(search.query).casefold()
+    facts = [
+        (MemoryRead.model_validate(memory), distance, rank, labels)
+        for memory, distance, rank, labels in rows
+    ]
+    timing: list[float | None] = [None] * len(facts)
+    if combined:
+        today = datetime.now(UTC).date()
+        intent = search.temporal or infer_temporal_search(search.query, today)
+        timing = temporal_scores(
+            intent, [memory.temporal for memory, *_ in facts], today
+        )
     ranked = []
-    for memory, cosine_distance, rank, labels in rows:
+    for (memory, cosine_distance, rank, labels), temporal_score in zip(
+        facts, timing, strict=True
+    ):
         matched = sorted(
             {
                 label
@@ -163,13 +185,16 @@ async def search_memories(
         score = semantic_score
         if combined:
             score = 0.7 * semantic_score + 0.2 * keyword_score + 0.1 * entity_score
+        if temporal_score is not None:
+            score = 0.75 * score + 0.25 * temporal_score
         ranked.append(
             MemorySearchHit(
-                **MemoryRead.model_validate(memory).model_dump(),
+                **memory.model_dump(),
                 similarity=similarity,
                 keyword_score=keyword_score,
                 entity_score=entity_score,
                 matched_entities=matched,
+                temporal_score=temporal_score,
                 score=score,
             )
         )
@@ -193,10 +218,14 @@ def _budget_search_hits(
 ) -> list[MemorySearchHit]:
     """Return distinct whole facts within the requested count and text budgets."""
     accepted = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, TemporalIdentity | None]] = set()
     remaining = search.max_content_chars
     for hit in ranked:
-        key = (hit.memory_type, normalize_memory_text(hit.content))
+        key = (
+            hit.memory_type,
+            normalize_memory_text(hit.content),
+            hit.temporal.identity() if hit.temporal else None,
+        )
         if key in seen or len(hit.content) > remaining:
             continue
         accepted.append(hit)
@@ -231,6 +260,7 @@ class MemoryRevisionRead(BaseModel):
     memory_type: str
     source_event_id: UUID
     created_at: AwareDatetime
+    temporal: TemporalDetails | None = None
 
 
 async def _require_source_event(
@@ -257,13 +287,20 @@ def _set_embedding(memory: Memory, vector: list[float] | None) -> None:
 
 
 async def create_memory(
-    session: AsyncSession, data: MemoryCreate, *, embedding: list[float] | None = None
+    session: AsyncSession,
+    data: MemoryCreate,
+    *,
+    embedding: list[float] | None = None,
+    temporal: TemporalDetails | None = None,
 ) -> Memory:
     """Flush a fact and its initial history without committing the caller's work."""
     await _require_source_event(
         session, data.source_event_id, data.owner_id, data.scope_id
     )
-    memory = Memory(**data.model_dump())
+    memory = Memory(
+        **data.model_dump(),
+        temporal=temporal.model_dump(mode="json") if temporal else None,
+    )
     _set_embedding(memory, embedding)
     session.add(memory)
     await session.flush()
@@ -289,6 +326,7 @@ def _record_revision(
                 version_number=version_number,
                 content=memory.content,
                 memory_type=memory.memory_type,
+                temporal=memory.temporal,
             ),
             MemoryOperation(
                 owner_id=memory.owner_id,
@@ -350,6 +388,11 @@ async def correct_memory(
     )
     if memory.content != correction.content or embedding is not None:
         _set_embedding(memory, embedding)
+    if (memory.content, memory.source_event_id) != (
+        correction.content,
+        correction.source_event_id,
+    ):
+        memory.temporal = None
     if memory.content != correction.content:
         await session.execute(
             delete(MemoryEntity).where(MemoryEntity.memory_id == memory.id)

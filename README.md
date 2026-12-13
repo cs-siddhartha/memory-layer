@@ -15,8 +15,10 @@ curl http://127.0.0.1:8000/health
 
 ## Search
 
-1. **Retrieve by meaning.** A search for `SSO` can find both “Atlas uses one identity provider” and “Atlas ships Single Sign-On (SSO).”
-2. **Rerank the candidates.** The score combines semantic similarity (70%), keyword relevance (20%), and entity matches (10%). The exact term and linked alias can move the second memory to the top.
+Vector search selects candidates by meaning. The base score combines semantic similarity (70%), keyword relevance (20%), and entity matches (10%). For questions about time, the final score combines the base score (75%) and temporal relevance (25%).
+
+- **Search for `SSO`.** Suppose vector search finds a 2021 decision to use one identity provider and a 2024 rollout of Single Sign-On (SSO). The exact keyword and linked alias can put the rollout first, with an illustrative base score of 0.81 versus 0.67.
+- **Search for `SSO` with a 2021 date range.** The same candidates can change order. The 2021 decision gets a temporal score of 1, bringing its final score to 0.75. The 2024 rollout gets a temporal score of 0 and a final score of 0.61. Undated memories remain eligible.
 
 We start with vector candidates to find memories phrased differently and to measure what keyword and entity boosts add on a fixed set. Giving meaning 70% of the score keeps paraphrases competitive when an exact word match is incidental. Keyword matches get 20%, and linked names and aliases get 10% because a name match alone can be ambiguous. These are starting weights.
 

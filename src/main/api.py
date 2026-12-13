@@ -194,8 +194,8 @@ async def post_memory_search(
 ) -> list[MemorySearchHit]:
     """Embed the query and retrieve matching facts from the authorized scope.
 
-    Combined ranking reranks the semantic candidate window. Keyword and entity
-    matches outside that window cannot enter the response.
+    Combined ranking uses keyword, entity, and applicable temporal signals within
+    the semantic candidate window. Temporal intent can be supplied explicitly.
     """
     require_scope(caller, data.owner_id, data.scope_id)
     embedding = await _embed_text(request, data.query)

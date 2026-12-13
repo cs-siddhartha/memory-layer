@@ -35,9 +35,11 @@ from main.models import (
     SourceEvent,
 )
 from main.source_events import SourceEventCreate, SourceEventRead, source_event_values
+from main.temporal import TemporalDetails, TemporalIdentity
 
 IngestionKey = Annotated[Identifier, Field(max_length=200)]
 _INGESTION_KEY = TypeAdapter(IngestionKey)
+FactKey = tuple[str, str, TemporalIdentity | None]
 
 
 class IdempotencyConflict(ValueError):
@@ -57,6 +59,7 @@ class PreparedFact(BaseModel):
     memory_type: Identifier = "fact"
     embedding: list[float] | None = None
     entities: list[EntityMention] = Field(default_factory=list)
+    temporal: TemporalDetails | None = None
 
 
 class IngestionResult(BaseModel):
@@ -96,15 +99,21 @@ async def ingest_source(
         candidates = await extract_facts_with_context(
             extraction_client, embedding_client, sessions, source, model=model
         )
-        distinct: dict[str, FactCandidate] = {}
+        distinct: dict[tuple[str, TemporalIdentity | None], FactCandidate] = {}
         for candidate in candidates:
-            distinct.setdefault(normalize_memory_text(candidate.content), candidate)
+            identity = candidate.temporal.identity() if candidate.temporal else None
+            distinct.setdefault(
+                (normalize_memory_text(candidate.content), identity), candidate
+            )
         vectors = await generate_embeddings(
             embedding_client, [candidate.content for candidate in distinct.values()]
         )
         prepared = [
             PreparedFact(
-                content=candidate.content, embedding=vector, entities=candidate.entities
+                content=candidate.content,
+                embedding=vector,
+                entities=candidate.entities,
+                temporal=candidate.temporal,
             )
             for candidate, vector in zip(distinct.values(), vectors, strict=True)
         ]
@@ -150,7 +159,23 @@ async def stage_ingestion(
             )
         )
     ).one()
-    if SourceEventCreate.model_validate(event, from_attributes=True) != data:
+    stored = SourceEventCreate.model_validate(event, from_attributes=True)
+    # Equal instants with different local calendar dates can resolve "yesterday" differently.
+    event_day = data.occurred_at.date() if data.occurred_at else None
+    received_days = [
+        msg.occurred_at.date() if msg.occurred_at else None for msg in data.messages
+    ]
+    stored_days = [
+        msg.occurred_at.date() if msg.occurred_at else None for msg in stored.messages
+    ]
+    if (
+        stored != data
+        or received_days != stored_days
+        or (
+            event.occurred_local_date is not None
+            and event.occurred_local_date != event_day
+        )
+    ):
         raise IdempotencyConflict(
             "Ingestion key already used with a different source event"
         )
@@ -188,10 +213,11 @@ async def complete_ingestion(
     if event.ingestion_completed_at is not None:
         return None
 
-    candidates: dict[tuple[str, str], PreparedFact] = {}
+    candidates: dict[FactKey, PreparedFact] = {}
     for fact in facts:
         normalized = normalize_memory_text(fact.content)
-        candidates.setdefault((fact.memory_type, normalized), fact)
+        identity = fact.temporal.identity() if fact.temporal else None
+        candidates.setdefault((fact.memory_type, normalized, identity), fact)
 
     created = 0
     if candidates:
@@ -203,18 +229,29 @@ async def complete_ingestion(
             func.regexp_replace(Memory.content, MEMORY_WHITESPACE, " ", "g"), type_=Text
         )
         rows = await session.execute(
-            select(Memory.id, Memory.memory_type, normalized_content)
+            select(Memory.id, Memory.memory_type, normalized_content, Memory.temporal)
             .where(
                 Memory.owner_id == owner_id,
                 Memory.scope_id == scope_id,
-                tuple_(Memory.memory_type, normalized_content).in_(list(candidates)),
+                tuple_(Memory.memory_type, normalized_content).in_(
+                    list(
+                        {
+                            (memory_type, content)
+                            for memory_type, content, _ in candidates
+                        }
+                    )
+                ),
             )
             .order_by(Memory.created_at, Memory.id)
             .with_for_update()
         )
-        existing: dict[tuple[str, str], UUID] = {}
-        for memory_id, memory_type, content in rows:
-            existing.setdefault((memory_type, content), memory_id)
+        existing: dict[FactKey, UUID] = {}
+        for memory_id, memory_type, content, raw_temporal in rows:
+            temporal = (
+                TemporalDetails.model_validate(raw_temporal) if raw_temporal else None
+            )
+            identity = temporal.identity() if temporal else None
+            existing.setdefault((memory_type, content, identity), memory_id)
         versions: dict[UUID, int] = {}
         if existing:
             revisions = await session.execute(
@@ -247,6 +284,7 @@ async def complete_ingestion(
                     content=fact.content,
                 ),
                 embedding=fact.embedding,
+                temporal=fact.temporal,
             )
             session.add_all(
                 MemoryEntity(

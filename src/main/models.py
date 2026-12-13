@@ -1,12 +1,13 @@
 """Initial memory records with database-enforced provenance and scope consistency."""
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
 from pgvector.sqlalchemy import VECTOR
 from sqlalchemy import (
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKeyConstraint,
     Index,
@@ -79,6 +80,7 @@ class SourceEvent(ScopedRecord, Base):
     external_event_id: Mapped[str | None] = mapped_column(Text)
     messages: Mapped[list[dict[str, Any]]] = mapped_column(JSONB)
     occurred_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    occurred_local_date: Mapped[date | None] = mapped_column(Date)
     idempotency_key: Mapped[str | None] = mapped_column(Text)
     ingestion_completed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True)
@@ -122,6 +124,7 @@ class Memory(ScopedRecord, Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+    temporal: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
 
 
 class MemoryEntity(ScopedRecord, Base):
@@ -168,6 +171,7 @@ class MemoryVersion(ScopedRecord, Base):
     version_number: Mapped[int] = mapped_column(Integer)
     content: Mapped[str] = mapped_column(Text)
     memory_type: Mapped[str] = mapped_column(Text, server_default="fact")
+    temporal: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
 
 
 class MemoryOperation(ScopedRecord, Base):
