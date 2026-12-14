@@ -23,3 +23,7 @@ Vector search selects candidates by meaning. The base score combines semantic si
 We start with vector candidates to find memories phrased differently and to measure what keyword and entity boosts add on a fixed set. Giving meaning 70% of the score keeps paraphrases competitive when an exact word match is incidental. Keyword matches get 20%, and linked names and aliases get 10% because a name match alone can be ambiguous. These are starting weights.
 
 A 50/50 blend gives semantic and keyword scores equal weight. Candidate selection is a separate choice. Running keyword search independently would let exact names and IDs enter the results even when they fall outside the vector candidate window.
+
+## Evaluation
+
+Run `uv run python -m evaluation.run` with Docker to check retrieval quality and recovery against a disposable database. See the [baseline results and deletion limits](evaluation/README.md).

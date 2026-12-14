@@ -17,9 +17,9 @@ from main.mcp_adapter import AuthenticatedMCP, build_mcp_server
 from main.service_errors import DEPENDENCY_ERRORS, ServiceError, dependency_failure
 
 
-def create_app() -> FastAPI:
+def create_app(settings: Settings | None = None) -> FastAPI:
     """Validate configuration before serving requests and assemble the HTTP app."""
-    settings = Settings()
+    settings = settings if settings is not None else Settings()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
