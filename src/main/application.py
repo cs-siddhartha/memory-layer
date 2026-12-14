@@ -1,20 +1,20 @@
-"""HTTP entry point for the memory service."""
+"""Serve the REST and MCP adapters from one application."""
 
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 
 import httpx2
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import IntegrityError, OperationalError
-from sqlalchemy.exc import TimeoutError as DatabaseTimeoutError
+from mcp.server.transport_security import TransportSecuritySettings
 from sqlalchemy.ext.asyncio import async_sessionmaker
+from starlette.routing import Route
 
 from main.api import router
 from main.config import Settings
 from main.database import create_database_engine
-from main.embeddings import EmbeddingUnavailable
-from main.extraction import ExtractionUnavailable
+from main.mcp_adapter import AuthenticatedMCP, build_mcp_server
+from main.service_errors import DEPENDENCY_ERRORS, ServiceError, dependency_failure
 
 
 def create_app() -> FastAPI:
@@ -57,6 +57,7 @@ def create_app() -> FastAPI:
                         timeout=30.0,
                     )
                 )
+            await resources.enter_async_context(mcp.session_manager.run())
             try:
                 yield
             finally:
@@ -67,45 +68,30 @@ def create_app() -> FastAPI:
     app = FastAPI(title=settings.app_name, lifespan=lifespan)
     app.state.api_clients = settings.api_clients
     app.include_router(router)
+    mcp = build_mcp_server(settings.app_name, app.state)
+    mcp_app = mcp.streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(
+            allowed_hosts=list(settings.mcp_allowed_hosts),
+            allowed_origins=list(settings.mcp_allowed_origins),
+        ),
+    )
+    app.router.routes.append(
+        Route("/mcp", AuthenticatedMCP(mcp_app), methods=["GET", "POST", "DELETE"])
+    )
 
-    @app.exception_handler(EmbeddingUnavailable)
-    async def embedding_unavailable(_request: Request, _exc: Exception) -> JSONResponse:
-        """Return a retriable response without leaking provider details or fact text."""
-        return JSONResponse(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            content={
-                "detail": "Embedding provider is unavailable or returned an invalid vector"
-            },
-        )
+    @app.exception_handler(ServiceError)
+    async def service_error(_request: Request, exc: ServiceError) -> JSONResponse:
+        """Expose a safe application failure in the existing REST error shape."""
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
 
-    @app.exception_handler(OperationalError)
-    @app.exception_handler(DatabaseTimeoutError)
-    async def database_unavailable(_request: Request, _exc: Exception) -> JSONResponse:
-        """Keep database connection details out of HTTP failure responses."""
-        return JSONResponse(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            content={"detail": "Database is unavailable"},
-        )
+    async def dependency_error(request: Request, exc: Exception) -> JSONResponse:
+        """Use the same provider and database error mapping as MCP."""
+        return await service_error(request, dependency_failure(exc))
 
-    @app.exception_handler(ExtractionUnavailable)
-    async def extraction_unavailable(
-        _request: Request, _exc: Exception
-    ) -> JSONResponse:
-        """Keep failed ingestion retryable and provider responses private."""
-        return JSONResponse(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            content={
-                "detail": "Extraction provider is unavailable or returned invalid evidence"
-            },
-        )
-
-    @app.exception_handler(IntegrityError)
-    async def constraint_conflict(_request: Request, _exc: Exception) -> JSONResponse:
-        """Report rejected writes without exposing SQL or stored source content."""
-        return JSONResponse(
-            status_code=status.HTTP_409_CONFLICT,
-            content={"detail": "A database constraint prevents this write"},
-        )
+    for error in DEPENDENCY_ERRORS:
+        app.add_exception_handler(error, dependency_error)
 
     @app.get("/health")
     async def health() -> dict[str, str]:

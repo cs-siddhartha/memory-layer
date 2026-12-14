@@ -7,6 +7,7 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from main.config import ApiClientGrant
+from main.service_errors import ServiceError
 
 bearer = HTTPBearer(auto_error=False)
 
@@ -32,7 +33,7 @@ async def authenticate_client(
 def require_scope(client: ApiClientGrant, owner_id: str, scope_id: str) -> None:
     """Treat request identifiers as filters within the authenticated grant."""
     if owner_id != client.owner_id or scope_id not in client.scope_ids:
-        raise HTTPException(
+        raise ServiceError(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access to this owner and scope is denied",
         )

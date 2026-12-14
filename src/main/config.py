@@ -51,6 +51,15 @@ class Settings(BaseSettings):
     extraction_base_url: AnyHttpUrl = AnyHttpUrl("https://api.openai.com/v1/")
     extraction_model: Identifier = "gpt-4.1-mini"
     api_clients: tuple[ApiClientGrant, ...] = ()
+    mcp_allowed_hosts: tuple[Identifier, ...] = (
+        "127.0.0.1",
+        "127.0.0.1:*",
+        "localhost",
+        "localhost:*",
+        "[::1]",
+        "[::1]:*",
+    )
+    mcp_allowed_origins: tuple[Identifier, ...] = ()
 
     @field_validator("api_clients")
     @classmethod
