@@ -7,30 +7,33 @@ import httpx2
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from mcp.server.transport_security import TransportSecuritySettings
-from sqlalchemy.ext.asyncio import async_sessionmaker
 from starlette.routing import Route
 
 from main.api import router
 from main.config import Settings
-from main.database import create_database_engine
+from main.database import SessionFactory, open_database
 from main.mcp_adapter import AuthenticatedMCP, build_mcp_server
 from main.service_errors import DEPENDENCY_ERRORS, ServiceError, dependency_failure
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    sessions: SessionFactory | None = None,
+    enable_mcp: bool = True,
+) -> FastAPI:
     """Validate configuration before serving requests and assemble the HTTP app."""
     settings = settings if settings is not None else Settings()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         """Share a connection pool across requests and dispose it on shutdown."""
-        engine = create_database_engine(settings) if settings.database_url else None
-        app.state.session_factory = (
-            async_sessionmaker(engine, expire_on_commit=False) if engine else None
-        )
         async with AsyncExitStack() as resources:
-            if engine is not None:
-                resources.push_async_callback(engine.dispose)
+            app.state.session_factory = (
+                await resources.enter_async_context(open_database(settings))
+                if sessions is None and settings.database_url
+                else sessions
+            )
             app.state.embedding_client = None
             app.state.extraction_client = None
             app.state.extraction_model = settings.extraction_model
@@ -57,7 +60,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         timeout=30.0,
                     )
                 )
-            await resources.enter_async_context(mcp.session_manager.run())
+            if mcp is not None:
+                await resources.enter_async_context(mcp.session_manager.run())
             try:
                 yield
             finally:
@@ -68,18 +72,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title=settings.app_name, lifespan=lifespan)
     app.state.api_clients = settings.api_clients
     app.include_router(router)
-    mcp = build_mcp_server(settings.app_name, app.state)
-    mcp_app = mcp.streamable_http_app(
-        stateless_http=True,
-        json_response=True,
-        transport_security=TransportSecuritySettings(
-            allowed_hosts=list(settings.mcp_allowed_hosts),
-            allowed_origins=list(settings.mcp_allowed_origins),
-        ),
-    )
-    app.router.routes.append(
-        Route("/mcp", AuthenticatedMCP(mcp_app), methods=["GET", "POST", "DELETE"])
-    )
+    mcp = build_mcp_server(settings.app_name, app.state) if enable_mcp else None
+    if mcp is not None:
+        mcp_app = mcp.streamable_http_app(
+            stateless_http=True,
+            json_response=True,
+            transport_security=TransportSecuritySettings(
+                allowed_hosts=list(settings.mcp_allowed_hosts),
+                allowed_origins=list(settings.mcp_allowed_origins),
+            ),
+        )
+        app.router.routes.append(
+            Route("/mcp", AuthenticatedMCP(mcp_app), methods=["GET", "POST", "DELETE"])
+        )
 
     @app.exception_handler(ServiceError)
     async def service_error(_request: Request, exc: ServiceError) -> JSONResponse:

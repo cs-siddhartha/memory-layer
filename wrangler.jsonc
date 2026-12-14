@@ -1,0 +1,12 @@
+{
+  "name": "memory-layer",
+  "main": "src/worker.py",
+  "compatibility_date": "2026-12-13",
+  "compatibility_flags": ["python_workers"],
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      "id": "00000000000000000000000000000000"
+    }
+  ]
+}

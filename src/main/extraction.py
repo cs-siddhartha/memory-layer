@@ -6,8 +6,8 @@ from uuid import UUID
 
 import httpx2
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from main.database import SessionFactory
 from main.embeddings import generate_embedding
 from main.entities import EntityMention, ground_entities
 from main.memories import MemorySearch, search_memories
@@ -198,7 +198,7 @@ async def extract_facts(
 async def extract_facts_with_context(
     extraction_client: httpx2.AsyncClient,
     embedding_client: httpx2.AsyncClient,
-    sessions: async_sessionmaker[AsyncSession],
+    sessions: SessionFactory,
     source: SourceEventRead,
     *,
     model: str = "gpt-4.1-mini",

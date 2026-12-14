@@ -10,9 +10,9 @@ import httpx2
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from sqlalchemy import Text, func, select, tuple_
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from main.config import Identifier
+from main.database import MemorySession, SessionFactory
 from main.embeddings import EmbeddingUnavailable, generate_embeddings
 from main.entities import EntityMention
 from main.extraction import (
@@ -71,8 +71,8 @@ class IngestionResult(BaseModel):
 
 
 async def ingest_source(
-    session: AsyncSession,
-    sessions: async_sessionmaker[AsyncSession],
+    session: MemorySession,
+    sessions: SessionFactory,
     data: SourceEventCreate,
     key: str,
     *,
@@ -132,7 +132,7 @@ async def ingest_source(
 
 
 async def stage_ingestion(
-    session: AsyncSession, data: SourceEventCreate, idempotency_key: str
+    session: MemorySession, data: SourceEventCreate, idempotency_key: str
 ) -> SourceEvent:
     """Insert pending evidence or return the original event for an identical retry.
 
@@ -183,7 +183,7 @@ async def stage_ingestion(
 
 
 async def complete_ingestion(
-    session: AsyncSession,
+    session: MemorySession,
     *,
     source_event_id: UUID,
     owner_id: str,

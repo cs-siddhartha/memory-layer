@@ -13,9 +13,9 @@ from pydantic import (
     field_validator,
 )
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from main.config import Identifier
+from main.database import MemorySession
 from main.models import SourceEvent
 
 
@@ -65,7 +65,7 @@ class SourceEventRead(SourceEventCreate):
 
 
 async def create_source_event(
-    session: AsyncSession, data: SourceEventCreate
+    session: MemorySession, data: SourceEventCreate
 ) -> SourceEvent:
     """Flush a source event and its UUID without committing the caller's transaction.
 
@@ -92,7 +92,7 @@ def source_event_values(data: SourceEventCreate) -> dict[str, object]:
 
 
 async def get_source_event(
-    session: AsyncSession,
+    session: MemorySession,
     event_id: UUID,
     *,
     owner_id: str,
@@ -114,7 +114,7 @@ async def get_source_event(
 
 
 async def list_source_events(
-    session: AsyncSession,
+    session: MemorySession,
     *,
     owner_id: str,
     scope_id: str,

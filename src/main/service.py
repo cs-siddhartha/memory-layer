@@ -7,11 +7,11 @@ from typing import cast
 from uuid import UUID
 
 import httpx2
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.datastructures import State
 
 from main.auth import require_scope
 from main.config import ApiClientGrant
+from main.database import MemorySession, SessionFactory
 from main.embeddings import generate_embedding
 from main.ingestion import IdempotencyConflict, IngestionResult, ingest_source
 from main.memories import (
@@ -46,8 +46,8 @@ class MemoryService:
     """Bind a caller and database session to the shared memory operations."""
 
     caller: ApiClientGrant
-    session: AsyncSession
-    sessions: async_sessionmaker[AsyncSession]
+    session: MemorySession
+    sessions: SessionFactory
     embedding_client: httpx2.AsyncClient | None
     extraction_client: httpx2.AsyncClient | None
     extraction_model: str
@@ -225,7 +225,7 @@ async def open_memory_service(
 ) -> AsyncIterator[MemoryService]:
     """Borrow the shared resources and close the caller's session on exit."""
     sessions = cast(
-        async_sessionmaker[AsyncSession] | None,
+        SessionFactory | None,
         getattr(state, "session_factory", None),
     )
     if sessions is None:

@@ -27,3 +27,16 @@ A 50/50 blend gives semantic and keyword scores equal weight. Candidate selectio
 ## Evaluation
 
 Run `uv run python -m evaluation.run` with Docker to check retrieval quality and recovery against a disposable database. See the [baseline results and deletion limits](evaluation/README.md).
+
+## Cloudflare Python Workers
+
+The Worker serves `/v1` and `/mcp` using PostgreSQL with pgvector through Hyperdrive. Install Node.js for `npx`, which Pywrangler uses to run Wrangler. Apply migrations with `uv run alembic upgrade head` from the repository root.
+
+**Run locally.** Set `CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE` to a plain `postgresql://` URL. Put the client grants, provider keys, and any optional provider settings from [`.env.example`](.env.example) in `.dev.vars`. [Hyperdrive local development](https://developers.cloudflare.com/hyperdrive/configuration/local-development/)
+
+```sh
+uv sync --locked
+uv run pywrangler dev
+```
+
+**Deploy.** Create a Hyperdrive configuration with query caching disabled and set its ID in [`wrangler.jsonc`](wrangler.jsonc). Sign in with `npx wrangler login`, then run `uv run pywrangler deploy`. Upload the client grants and provider keys with `npx wrangler secret put NAME`. Set `MEMORY_LAYER_MCP_ALLOWED_HOSTS` to a JSON array containing your public Worker hostname. Check `/health`, then verify an authenticated write and search. [Hyperdrive setup](https://developers.cloudflare.com/hyperdrive/get-started/) · [Worker secrets](https://developers.cloudflare.com/workers/configuration/secrets/)

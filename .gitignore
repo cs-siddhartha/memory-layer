@@ -9,3 +9,8 @@ dist/
 docs/
 .mypy_cache/
 .ruff_cache/
+/.dev.vars*
+/.venv-workers/
+/.wrangler/
+/python_modules/
+/pylock.toml

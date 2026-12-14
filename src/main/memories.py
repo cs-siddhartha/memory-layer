@@ -10,10 +10,10 @@ from pgvector.sqlalchemy import VECTOR
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import Float, bindparam, case, delete, func, literal, or_, select
 from sqlalchemy.dialects.postgresql import JSONB, REGCONFIG
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
 from main.config import Identifier
+from main.database import MemorySession
 from main.embeddings import EMBEDDING_DIMENSIONS, EMBEDDING_MODEL, EMBEDDING_VERSION
 from main.entities import label_pattern, normalize_label
 from main.models import (
@@ -102,7 +102,7 @@ def normalize_memory_text(content: str) -> str:
 
 
 async def search_memories(
-    session: AsyncSession, search: MemorySearch, embedding: list[float]
+    session: MemorySession, search: MemorySearch, embedding: list[float]
 ) -> list[MemorySearchHit]:
     """Retrieve scoped semantic candidates, then rank and budget the returned facts."""
     query_vector = bindparam(
@@ -264,7 +264,7 @@ class MemoryRevisionRead(BaseModel):
 
 
 async def _require_source_event(
-    session: AsyncSession, source_event_id: UUID, owner_id: str, scope_id: str
+    session: MemorySession, source_event_id: UUID, owner_id: str, scope_id: str
 ) -> None:
     """Check that evidence belongs to the same owner and scope as the fact."""
     source_id = await session.scalar(
@@ -287,7 +287,7 @@ def _set_embedding(memory: Memory, vector: list[float] | None) -> None:
 
 
 async def create_memory(
-    session: AsyncSession,
+    session: MemorySession,
     data: MemoryCreate,
     *,
     embedding: list[float] | None = None,
@@ -310,7 +310,7 @@ async def create_memory(
 
 
 def _record_revision(
-    session: AsyncSession,
+    session: MemorySession,
     memory: Memory,
     version_number: int,
     operation: Literal["add", "correct"],
@@ -340,7 +340,7 @@ def _record_revision(
 
 
 async def get_memory(
-    session: AsyncSession,
+    session: MemorySession,
     memory_id: UUID,
     *,
     owner_id: str,
@@ -357,7 +357,7 @@ async def get_memory(
 
 
 async def correct_memory(
-    session: AsyncSession,
+    session: MemorySession,
     memory: Memory,
     correction: MemoryCorrection,
     *,
@@ -407,7 +407,7 @@ async def correct_memory(
 
 
 async def list_memory_revisions(
-    session: AsyncSession, memory: Memory, *, limit: int, offset: int
+    session: MemorySession, memory: Memory, *, limit: int, offset: int
 ) -> Sequence[MemoryVersion]:
     """Read snapshots of a scoped memory, newest revision first."""
     result = await session.scalars(
@@ -420,7 +420,7 @@ async def list_memory_revisions(
     return result.all()
 
 
-async def delete_memory(session: AsyncSession, memory: Memory) -> None:
+async def delete_memory(session: MemorySession, memory: Memory) -> None:
     """Remove a locked memory and its dependent rows while keeping source events."""
     await session.execute(
         delete(MemoryOperation).where(MemoryOperation.memory_id == memory.id)
@@ -433,7 +433,7 @@ async def delete_memory(session: AsyncSession, memory: Memory) -> None:
 
 
 async def list_memories(
-    session: AsyncSession,
+    session: MemorySession,
     *,
     owner_id: str,
     scope_id: str,
