@@ -131,8 +131,8 @@ async def post_memory_search(
 ) -> list[MemorySearchHit]:
     """Embed the query and retrieve matching facts from the authorized scope.
 
-    Combined ranking uses keyword, entity, and applicable temporal signals within
-    the semantic candidate window. Temporal intent can be supplied explicitly.
+    Combined search merges vector and keyword candidates before ranking them.
+    Temporal intent can be supplied explicitly.
     """
     return await service.search(data)
 

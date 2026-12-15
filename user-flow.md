@@ -34,7 +34,7 @@ sequenceDiagram
     API->>Service: Authenticate the caller and pass the query
     Service->>Service: Check owner and scope access
     Service->>Models: Embed the query
-    Service->>DB: Select scoped vector candidates and load ranking signals
+    Service->>DB: Retrieve scoped vector and keyword candidates, then merge by ID
     Service->>Service: Rerank using keyword, entity, and applicable time signals
     Service-->>API: Return ranked facts and their source IDs
     API-->>Reader: Return the search results

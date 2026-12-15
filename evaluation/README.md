@@ -28,4 +28,6 @@ Across 14 source cases, all 11 expected fact links were present with no extra fa
 - A different source already in flight could recreate the same fact under a new ID after deletion. A staged source that failed before deletion could also recreate it on retry. Both cases reproduce with `--strict-delete`. Define the expected scope of deletion and enforce it against pending writes in a separate increment.
 - PostgreSQL restored the original memory, vector, revision, and entity link from a backup taken before deletion. A backup taken afterward restored their absence. The original source message remains available after a memory deletion. Deployments need to set their own expiry for older archives and account for retained sources separately. [PostgreSQL logical backups](https://www.postgresql.org/docs/current/app-pgdump.html)
 
-The exact lookup for `AUTH-217` stayed outside the vector candidate set in both rankings. Independent lexical retrieval is the follow-up for that recall gap. Run the suite with live provider credentials to measure model quality and provider latency separately from replay.
+## Independent keyword retrieval
+
+The same replay after adding keyword candidates returned the exact `AUTH-217` memory first. Combined Recall@3 and mean reciprocal rank@3 reached **1.00**, up from **0.80** on both measures in the baseline above. Vector-only Recall@3 stayed at **0.80**. Run the suite with live provider credentials to measure model quality and provider latency separately from replay.

@@ -110,6 +110,11 @@ class Memory(ScopedRecord, Base):
         ),
         Index("ix_memories_owner_scope_created", "owner_id", "scope_id", "created_at"),
         Index("ix_memories_source_event_id", "source_event_id"),
+        Index(
+            "ix_memories_content_fts",
+            text("to_tsvector('english'::regconfig, content)"),
+            postgresql_using="gin",
+        ),
     )
 
     source_event_id: Mapped[UUID]

@@ -8,7 +8,18 @@ from uuid import UUID
 
 from pgvector.sqlalchemy import VECTOR
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
-from sqlalchemy import Float, bindparam, case, delete, func, literal, or_, select
+from sqlalchemy import (
+    Float,
+    and_,
+    bindparam,
+    case,
+    delete,
+    func,
+    literal,
+    literal_column,
+    or_,
+    select,
+)
 from sqlalchemy.dialects.postgresql import JSONB, REGCONFIG
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -31,6 +42,7 @@ MemoryContent = Annotated[
     StringConstraints(strip_whitespace=True, min_length=1, pattern=r"^[^\x00]+$"),
 ]
 _MAX_CANDIDATES = 200
+_TICKET_ID = re.compile(r"[A-Za-z][A-Za-z0-9]*-[0-9]+", re.ASCII)
 MEMORY_WHITESPACE = "[ \t\n\r\f\v]+"
 
 
@@ -68,7 +80,12 @@ class MemorySearch(BaseModel):
     limit: int = Field(default=10, ge=1, le=100)
     memory_type: Identifier | None = None
     source_event_id: UUID | None = None
-    min_similarity: float | None = Field(default=None, ge=-1, le=1)
+    min_similarity: float | None = Field(
+        default=None,
+        ge=-1,
+        le=1,
+        description="Minimum cosine similarity for vector retrieval.",
+    )
     ranking: Literal["combined", "semantic"] = "combined"
     temporal: TemporalSearch | None = Field(
         default=None, description="Override temporal intent inference in combined mode."
@@ -84,8 +101,14 @@ class MemorySearch(BaseModel):
 class MemorySearchHit(MemoryRead):
     """Return the fact, evidence reference, and scores for its retrieval signals."""
 
-    similarity: float
+    similarity: float | None = Field(
+        description="Cosine similarity when a compatible embedding exists."
+    )
     keyword_score: float = Field(description="Normalized PostgreSQL keyword rank.")
+    exact_identifier_match: bool = Field(
+        default=False,
+        description="An exact ticket ID match that takes priority in combined ranking.",
+    )
     entity_score: float = Field(
         description="One if a linked name or alias appears in the query."
     )
@@ -104,36 +127,65 @@ def normalize_memory_text(content: str) -> str:
 async def search_memories(
     session: MemorySession, search: MemorySearch, embedding: list[float]
 ) -> list[MemorySearchHit]:
-    """Retrieve scoped semantic candidates, then rank and budget the returned facts."""
+    """Merge scoped candidates from vector and keyword retrieval, then rank whole facts."""
     query_vector = bindparam(
         "query_vector", embedding, type_=VECTOR(EMBEDDING_DIMENSIONS)
     )
     distance = Memory.embedding.op("<=>", return_type=Float())(query_vector)
     max_distance = 2.0 if search.min_similarity is None else 1.0 - search.min_similarity
-    statement = select(Memory.id, distance.label("distance")).where(
+    scoped = select(Memory.id).where(
         Memory.owner_id == search.owner_id,
         Memory.scope_id == search.scope_id,
+    )
+    if search.memory_type is not None:
+        scoped = scoped.where(Memory.memory_type == search.memory_type)
+    if search.source_event_id is not None:
+        scoped = scoped.where(_supported_by(search.source_event_id))
+
+    compatible_embedding = and_(
         Memory.embedding.is_not(None),
         Memory.embedding_model == EMBEDDING_MODEL,
         Memory.embedding_version == EMBEDDING_VERSION,
         Memory.embedding_dimensions == EMBEDDING_DIMENSIONS,
-        distance <= max_distance,
     )
-    if search.memory_type is not None:
-        statement = statement.where(Memory.memory_type == search.memory_type)
-    if search.source_event_id is not None:
-        statement = statement.where(_supported_by(search.source_event_id))
-    candidates = (
-        statement.order_by(distance, Memory.created_at.desc(), Memory.id.desc())
-        .limit(min(search.limit * 4, _MAX_CANDIDATES))
-        .cte("semantic_candidates")
-        .prefix_with("MATERIALIZED", dialect="postgresql")
+    candidate_limit = min(search.limit * 4, _MAX_CANDIDATES)
+    semantic_candidates = (
+        scoped.where(compatible_embedding, distance <= max_distance)
+        .order_by(distance, Memory.created_at.desc(), Memory.id.desc())
+        .limit(candidate_limit)
     )
     combined = search.ranking == "combined"
+    candidate_ids = semantic_candidates.cte("candidate_ids")
+    candidate_distance: ColumnElement[float] = distance
     keyword_rank: ColumnElement[float] = literal(0.0)
+    exact_identifier: ColumnElement[bool] = literal(False)
     entity_labels: ColumnElement[list[list[str]] | None] = literal(None, type_=JSONB)
     if combined:
-        keyword_rank = _keyword_rank(search.query)
+        # Use the same fixed expression as the GIN index.
+        dictionary = literal_column("'english'::regconfig", type_=REGCONFIG)
+        terms = func.plainto_tsquery(dictionary, search.query)
+        document = func.to_tsvector(dictionary, Memory.content)
+        keyword_match = document.bool_op("@@")(terms)
+        text_rank = func.ts_rank(document, terms, type_=Float)
+        keyword_rank = case((keyword_match, text_rank), else_=0.0)
+        if _TICKET_ID.fullmatch(search.query):
+            exact_identifier = Memory.content.bool_op("~*")(
+                rf"(^|[^[:alnum:]_-]){search.query}($|[^[:alnum:]_-])"
+            )
+        keyword_candidates = (
+            scoped.where(keyword_match)
+            .order_by(
+                exact_identifier.desc(),
+                text_rank.desc(),
+                Memory.created_at.desc(),
+                Memory.id.desc(),
+            )
+            .limit(candidate_limit)
+        )
+        candidate_ids = semantic_candidates.union(keyword_candidates).cte(
+            "candidate_ids"
+        )
+        candidate_distance = case((compatible_embedding, distance))
         entity_labels = (
             select(
                 func.jsonb_agg(
@@ -146,18 +198,20 @@ async def search_memories(
             .scalar_subquery()
         )
     rows = await session.execute(
-        select(Memory, candidates.c.distance, keyword_rank, entity_labels)
-        .join(candidates, Memory.id == candidates.c.id)
+        select(
+            Memory, candidate_distance, keyword_rank, entity_labels, exact_identifier
+        )
+        .join(candidate_ids, Memory.id == candidate_ids.c.id)
         .order_by(
-            candidates.c.distance,
+            candidate_distance.asc().nulls_last(),
             Memory.created_at.desc(),
             Memory.id.desc(),
         )
     )
     query = normalize_label(search.query).casefold()
     facts = [
-        (MemoryRead.model_validate(memory), distance, rank, labels)
-        for memory, distance, rank, labels in rows
+        (MemoryRead.model_validate(memory), cosine_distance, rank, labels, exact)
+        for memory, cosine_distance, rank, labels, exact in rows
     ]
     timing: list[float | None] = [None] * len(facts)
     if combined:
@@ -167,7 +221,7 @@ async def search_memories(
             intent, [memory.temporal for memory, *_ in facts], today
         )
     ranked = []
-    for (memory, cosine_distance, rank, labels), temporal_score in zip(
+    for (memory, cosine_distance, rank, labels, exact), temporal_score in zip(
         facts, timing, strict=True
     ):
         matched = sorted(
@@ -178,8 +232,12 @@ async def search_memories(
                 if re.search(label_pattern(label.casefold()), query)
             }
         )
-        similarity = 1.0 - cosine_distance
-        semantic_score = min(1.0, max(0.0, (similarity + 1.0) / 2.0))
+        similarity = 1.0 - cosine_distance if cosine_distance is not None else None
+        semantic_score = (
+            min(1.0, max(0.0, (similarity + 1.0) / 2.0))
+            if similarity is not None
+            else 0.0
+        )
         keyword_score = rank / (rank + 0.1)
         entity_score = float(bool(matched))
         score = semantic_score
@@ -192,25 +250,15 @@ async def search_memories(
                 **memory.model_dump(),
                 similarity=similarity,
                 keyword_score=keyword_score,
+                exact_identifier_match=exact,
                 entity_score=entity_score,
                 matched_entities=matched,
                 temporal_score=temporal_score,
                 score=score,
             )
         )
-    ranked.sort(key=lambda hit: hit.score, reverse=True)
+    ranked.sort(key=lambda hit: (hit.exact_identifier_match, hit.score), reverse=True)
     return _budget_search_hits(ranked, search)
-
-
-def _keyword_rank(query: str) -> ColumnElement[float]:
-    """Use English full-text ranking for candidates matching all non-stop terms."""
-    dictionary = bindparam("keyword_dictionary", "english", type_=REGCONFIG)
-    terms = func.plainto_tsquery(dictionary, query)
-    document = func.to_tsvector(dictionary, Memory.content)
-    return case(
-        (document.bool_op("@@")(terms), func.ts_rank(document, terms, type_=Float)),
-        else_=0.0,
-    )
 
 
 def _budget_search_hits(
