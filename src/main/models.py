@@ -110,11 +110,6 @@ class Memory(ScopedRecord, Base):
         ),
         Index("ix_memories_owner_scope_created", "owner_id", "scope_id", "created_at"),
         Index("ix_memories_source_event_id", "source_event_id"),
-        Index(
-            "ix_memories_content_fts",
-            text("to_tsvector('english'::regconfig, content)"),
-            postgresql_using="gin",
-        ),
     )
 
     source_event_id: Mapped[UUID]
@@ -130,6 +125,16 @@ class Memory(ScopedRecord, Base):
         DateTime(timezone=True), server_default=func.now()
     )
     temporal: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+
+
+class KeywordRevision(Base):
+    """Version each scope's keyword corpus independently of the serving process."""
+
+    __tablename__ = "keyword_revisions"
+
+    owner_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    scope_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    revision: Mapped[UUID] = mapped_column(nullable=False)
 
 
 class MemoryEntity(ScopedRecord, Base):

@@ -11,6 +11,7 @@ sequenceDiagram
     participant Service as Memory service
     participant Models as Model providers
     participant DB as PostgreSQL and pgvector
+    participant Keywords as BM25S
 
     User->>Writer: Record the SQLite decision
     Writer->>API: Submit messages and an idempotency key
@@ -34,8 +35,13 @@ sequenceDiagram
     API->>Service: Authenticate the caller and pass the query
     Service->>Service: Check owner and scope access
     Service->>Models: Embed the query
-    Service->>DB: Retrieve scoped vector and keyword candidates, then merge by ID
-    Service->>Service: Rerank using keyword, entity, and applicable time signals
+    Service->>DB: Read the keyword revision and retrieve scoped vector candidates
+    opt Keyword index is missing or stale
+        Service->>DB: Load current text for the scope
+        Service->>Keywords: Build the index for this revision
+    end
+    Service->>Keywords: Retrieve BM25 candidates from the cached index
+    Service->>Service: Merge by ID and rerank with vector, BM25, entity, and time signals
     Service-->>API: Return ranked facts and their source IDs
     API-->>Reader: Return the search results
     Reader-->>User: Atlas chose SQLite

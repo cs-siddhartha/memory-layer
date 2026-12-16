@@ -16,17 +16,17 @@ from sqlalchemy import (
     delete,
     func,
     literal,
-    literal_column,
     or_,
     select,
 )
-from sqlalchemy.dialects.postgresql import JSONB, REGCONFIG
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.sql.elements import ColumnElement
 
 from main.config import Identifier
 from main.database import MemorySession
 from main.embeddings import EMBEDDING_DIMENSIONS, EMBEDDING_MODEL, EMBEDDING_VERSION
 from main.entities import label_pattern, normalize_label
+from main.keyword_search import keyword_candidates
 from main.models import (
     Memory,
     MemoryEntity,
@@ -104,7 +104,7 @@ class MemorySearchHit(MemoryRead):
     similarity: float | None = Field(
         description="Cosine similarity when a compatible embedding exists."
     )
-    keyword_score: float = Field(description="Normalized PostgreSQL keyword rank.")
+    keyword_score: float = Field(description="Normalized BM25 score for a keyword hit.")
     exact_identifier_match: bool = Field(
         default=False,
         description="An exact ticket ID match that takes priority in combined ranking.",
@@ -157,34 +157,30 @@ async def search_memories(
     combined = search.ranking == "combined"
     candidate_ids = semantic_candidates.cte("candidate_ids")
     candidate_distance: ColumnElement[float] = distance
-    keyword_rank: ColumnElement[float] = literal(0.0)
-    exact_identifier: ColumnElement[bool] = literal(False)
+    keyword_ranks: dict[UUID, float] = {}
+    exact_id: re.Pattern[str] | None = None
     entity_labels: ColumnElement[list[list[str]] | None] = literal(None, type_=JSONB)
     if combined:
-        # Use the same fixed expression as the GIN index.
-        dictionary = literal_column("'english'::regconfig", type_=REGCONFIG)
-        terms = func.plainto_tsquery(dictionary, search.query)
-        document = func.to_tsvector(dictionary, Memory.content)
-        keyword_match = document.bool_op("@@")(terms)
-        text_rank = func.ts_rank(document, terms, type_=Float)
-        keyword_rank = case((keyword_match, text_rank), else_=0.0)
         if _TICKET_ID.fullmatch(search.query):
-            exact_identifier = Memory.content.bool_op("~*")(
-                rf"(^|[^[:alnum:]_-]){search.query}($|[^[:alnum:]_-])"
+            exact_id = re.compile(
+                rf"(?<![\w-]){re.escape(search.query)}(?![\w-])", re.IGNORECASE
             )
-        keyword_candidates = (
-            scoped.where(keyword_match)
-            .order_by(
-                exact_identifier.desc(),
-                text_rank.desc(),
-                Memory.created_at.desc(),
-                Memory.id.desc(),
-            )
-            .limit(candidate_limit)
+        allowed_ids = None
+        if search.memory_type is not None or search.source_event_id is not None:
+            allowed_ids = set(await session.scalars(scoped))
+        keyword_ranks = await keyword_candidates(
+            session,
+            search.owner_id,
+            search.scope_id,
+            search.query,
+            candidate_limit,
+            allowed_ids=allowed_ids,
+            exact_id=exact_id,
         )
-        candidate_ids = semantic_candidates.union(keyword_candidates).cte(
-            "candidate_ids"
-        )
+        if keyword_ranks:
+            candidate_ids = semantic_candidates.union(
+                scoped.where(Memory.id.in_(keyword_ranks))
+            ).cte("candidate_ids")
         candidate_distance = case((compatible_embedding, distance))
         entity_labels = (
             select(
@@ -198,9 +194,7 @@ async def search_memories(
             .scalar_subquery()
         )
     rows = await session.execute(
-        select(
-            Memory, candidate_distance, keyword_rank, entity_labels, exact_identifier
-        )
+        select(Memory, candidate_distance, entity_labels)
         .join(candidate_ids, Memory.id == candidate_ids.c.id)
         .order_by(
             candidate_distance.asc().nulls_last(),
@@ -210,8 +204,8 @@ async def search_memories(
     )
     query = normalize_label(search.query).casefold()
     facts = [
-        (MemoryRead.model_validate(memory), cosine_distance, rank, labels, exact)
-        for memory, cosine_distance, rank, labels, exact in rows
+        (MemoryRead.model_validate(memory), cosine_distance, labels)
+        for memory, cosine_distance, labels in rows
     ]
     timing: list[float | None] = [None] * len(facts)
     if combined:
@@ -221,7 +215,7 @@ async def search_memories(
             intent, [memory.temporal for memory, *_ in facts], today
         )
     ranked = []
-    for (memory, cosine_distance, rank, labels, exact), temporal_score in zip(
+    for (memory, cosine_distance, labels), temporal_score in zip(
         facts, timing, strict=True
     ):
         matched = sorted(
@@ -238,7 +232,8 @@ async def search_memories(
             if similarity is not None
             else 0.0
         )
-        keyword_score = rank / (rank + 0.1)
+        rank = keyword_ranks.get(memory.id, 0.0)
+        keyword_score = rank / (rank + 1.0)
         entity_score = float(bool(matched))
         score = semantic_score
         if combined:
@@ -250,7 +245,9 @@ async def search_memories(
                 **memory.model_dump(),
                 similarity=similarity,
                 keyword_score=keyword_score,
-                exact_identifier_match=exact,
+                exact_identifier_match=bool(
+                    exact_id and exact_id.search(memory.content)
+                ),
                 entity_score=entity_score,
                 matched_entities=matched,
                 temporal_score=temporal_score,
